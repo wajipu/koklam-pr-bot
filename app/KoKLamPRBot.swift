@@ -2410,8 +2410,16 @@ struct MainStreamWindowView: View {
         var id: String { rawValue }
     }
 
+    enum OpenPRFilter: String, CaseIterable, Identifiable {
+        case ready = "正式 PR"
+        case draft = "草稿 Draft"
+        case all = "全部"
+        var id: String { rawValue }
+    }
+
     @State private var inputText = ""
     @State private var selectedSegment: StreamSegment = .running
+    @State private var selectedOpenPRFilter: OpenPRFilter = .all
     @State private var selectedTimelineDay: String = "ALL"
     @State private var selectedHistoryDay: String = "ALL"
     @State private var expandedIDs: Set<String> = []
@@ -3657,62 +3665,169 @@ struct MainStreamWindowView: View {
     // MARK: - Auxiliary Sheets (Open PRs & Logs)
 
     private var openPRsSheetView: some View {
-        VStack(spacing: 0) {
+        let readyPRs = store.openPRs.filter { !$0.is_draft }
+        let draftPRs = store.openPRs.filter { $0.is_draft }
+        let visiblePRs: [OpenPR] = {
+            switch selectedOpenPRFilter {
+            case .ready: return readyPRs
+            case .draft: return draftPRs
+            case .all: return readyPRs + draftPRs
+            }
+        }()
+
+        return VStack(spacing: 0) {
             HStack {
                 Text("Open PR 列表 (\(store.openPRs.count))")
                     .font(.system(size: 14, weight: .bold))
                 Spacer()
-                Button("全部评审") {
+                Button("评审正式 PR") {
                     showOpenPRsSheet = false
+                    selectedSegment = .running
                     store.sendChat("open 都看下吧")
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.small)
+                .disabled(readyPRs.isEmpty)
                 Button("关闭") { showOpenPRsSheet = false }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
             }
-            .padding(14)
-            Divider().opacity(0.2)
-            ScrollView {
-                LazyVStack(spacing: 8) {
-                    ForEach(store.openPRs) { pr in
-                        HStack(spacing: 10) {
-                            VStack(alignment: .leading, spacing: 3) {
-                                HStack(spacing: 6) {
-                                    Text("\(pr.displayRepo)#\(pr.number)")
-                                        .font(.system(size: 12, weight: .semibold, design: .monospaced))
-                                        .foregroundStyle(.cyan)
-                                    Text(pr.title)
-                                        .font(.system(size: 12.5, weight: .medium))
-                                        .lineLimit(1)
-                                }
-                                Text("\(pr.head) → \(pr.base) · \(pr.sha8)")
-                                    .font(.system(size: 11, design: .monospaced))
-                                    .foregroundStyle(.secondary)
-                            }
-                            Spacer()
-                            Button("评审") {
-                                store.triggerManualReview(repo: pr.repo, number: pr.number, note: "", agentSession: "")
-                                showOpenPRsSheet = false
-                            }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
-                            if let u = URL(string: pr.url) {
-                                Button("打开") { NSWorkspace.shared.open(u) }
-                                    .buttonStyle(.plain)
-                                    .font(.system(size: 11.5))
-                                    .foregroundStyle(.secondary)
-                            }
+            .padding(.horizontal, 14)
+            .padding(.top, 14)
+            .padding(.bottom, 10)
+
+            // Segmented control: 正式 PR / 草稿 Draft / 全部
+            HStack(spacing: 6) {
+                ForEach(OpenPRFilter.allCases) { seg in
+                    let isSelected = selectedOpenPRFilter == seg
+                    let count: Int = {
+                        switch seg {
+                        case .ready: return readyPRs.count
+                        case .draft: return draftPRs.count
+                        case .all: return store.openPRs.count
                         }
-                        .padding(10)
-                        .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 8))
+                    }()
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.14)) {
+                            selectedOpenPRFilter = seg
+                        }
+                    } label: {
+                        HStack(spacing: 5) {
+                            Text(seg.rawValue)
+                                .font(.system(size: 11.5, weight: isSelected ? .semibold : .medium))
+                            Text("\(count)")
+                                .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1)
+                                .background(
+                                    (seg == .ready && count > 0)
+                                        ? Color.green.opacity(isSelected ? 0.3 : 0.18)
+                                        : (seg == .draft && count > 0 ? Color.yellow.opacity(isSelected ? 0.25 : 0.14) : Color.white.opacity(0.08)),
+                                    in: Capsule()
+                                )
+                                .foregroundStyle(
+                                    (seg == .ready && count > 0)
+                                        ? Color.green
+                                        : (seg == .draft && count > 0 ? Color.yellow : .white.opacity(0.6))
+                                )
+                        }
+                        .foregroundStyle(.white.opacity(isSelected ? 0.95 : 0.55))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 5.5)
+                        .background(isSelected ? Color.white.opacity(0.11) : Color.clear, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
                     }
+                    .buttonStyle(.plain)
                 }
-                .padding(14)
+            }
+            .padding(3)
+            .background(Color.white.opacity(0.045), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Color.white.opacity(0.07), lineWidth: 0.7))
+            .padding(.horizontal, 14)
+            .padding(.bottom, 10)
+
+            if selectedOpenPRFilter == .draft && !draftPRs.isEmpty {
+                HStack(spacing: 6) {
+                    Image(systemName: "info.circle")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.yellow.opacity(0.8))
+                    Text("草稿 PR 默认跳过自动审计与自动合并；可点右侧「评审」手动审，或在 GitHub 转为 Ready 后自动处理。")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.white.opacity(0.55))
+                    Spacer()
+                }
+                .padding(.horizontal, 14)
+                .padding(.bottom, 8)
+            }
+
+            Divider().opacity(0.2)
+
+            if visiblePRs.isEmpty {
+                VStack(spacing: 8) {
+                    Image(systemName: "tray")
+                        .font(.system(size: 22))
+                        .foregroundStyle(.white.opacity(0.28))
+                    Text("当前分类下没有 Open PR")
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(.white.opacity(0.45))
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                ScrollView {
+                    LazyVStack(spacing: 8) {
+                        ForEach(visiblePRs) { pr in
+                            HStack(spacing: 10) {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    HStack(spacing: 6) {
+                                        Text("\(pr.displayRepo)#\(pr.number)")
+                                            .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                                            .foregroundStyle(.cyan)
+                                        if pr.is_draft {
+                                            Text("Draft")
+                                                .font(.system(size: 9.5, weight: .semibold))
+                                                .foregroundStyle(.yellow.opacity(0.9))
+                                                .padding(.horizontal, 5)
+                                                .padding(.vertical, 1.5)
+                                                .background(Color.yellow.opacity(0.16), in: Capsule())
+                                        } else {
+                                            Text(pr.reviewed ? "已审" : "待审")
+                                                .font(.system(size: 9.5, weight: .semibold))
+                                                .foregroundStyle(pr.reviewed ? .green.opacity(0.9) : .orange.opacity(0.9))
+                                                .padding(.horizontal, 5)
+                                                .padding(.vertical, 1.5)
+                                                .background((pr.reviewed ? Color.green : Color.orange).opacity(0.16), in: Capsule())
+                                        }
+                                        Text(pr.title)
+                                            .font(.system(size: 12.5, weight: .medium))
+                                            .lineLimit(1)
+                                    }
+                                    Text("\(pr.head) → \(pr.base) · \(pr.sha8)")
+                                        .font(.system(size: 11, design: .monospaced))
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                Button("评审") {
+                                    selectedSegment = .running
+                                    store.triggerManualReview(repo: pr.repo, number: pr.number, note: "", agentSession: "")
+                                    showOpenPRsSheet = false
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                                if let u = URL(string: pr.url) {
+                                    Button("打开") { NSWorkspace.shared.open(u) }
+                                        .buttonStyle(.plain)
+                                        .font(.system(size: 11.5))
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            .padding(10)
+                            .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 8))
+                        }
+                    }
+                    .padding(14)
+                }
             }
         }
-        .frame(width: isPopover ? 500 : 580, height: 460)
+        .frame(width: isPopover ? 500 : 580, height: 480)
     }
 
     private var logsSheetView: some View {

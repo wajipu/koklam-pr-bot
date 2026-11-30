@@ -197,7 +197,12 @@ func runCmdWithEnv(ctx context.Context, cwd string, extraEnv []string, name stri
 }
 
 // runLocalCheck executes local CI build/test inside an ephemeral worktree and wipes all build output afterwards.
-func (b *Bot) runLocalCheck(cfg Config, repo string, pr GHPR) (bool, string) {
+func (b *Bot) runLocalCheck(cfg Config, repo string, pr GHPR, onProgress func(string)) (bool, string) {
+	report := func(msg string) {
+		if onProgress != nil && msg != "" {
+			onProgress(msg)
+		}
+	}
 	isJava := strings.EqualFold(repo, "koklam-saas/koklam-plus")
 	isGo := strings.EqualFold(repo, "koklam-saas/local-server-ddd")
 	if !isJava && !isGo {
@@ -210,6 +215,7 @@ func (b *Bot) runLocalCheck(cfg Config, repo string, pr GHPR) (bool, string) {
 	}
 
 	// Serialize local builds so Maven/Go caches never contend across concurrent PRs
+	report("等待本机编译锁...")
 	b.localCheckMu.Lock()
 	defer b.localCheckMu.Unlock()
 
@@ -218,6 +224,7 @@ func (b *Bot) runLocalCheck(cfg Config, repo string, pr GHPR) (bool, string) {
 	tmpWT := filepath.Join(os.TempDir(), fmt.Sprintf("koklam-pr-bot-ci-%s-%d-%d", short, pr.Number, time.Now().UnixMilli()))
 
 	defer func() {
+		report("清理临时 worktree 与构建缓存...")
 		ctxRm, cancelRm := context.WithTimeout(context.Background(), 30*time.Second)
 		_, _, _ = runCmd(ctxRm, repoDir, "", gitBin, "worktree", "remove", "--force", tmpWT)
 		cancelRm()
@@ -233,6 +240,7 @@ func (b *Bot) runLocalCheck(cfg Config, repo string, pr GHPR) (bool, string) {
 		baseRef = "develop"
 	}
 
+	report("拉取 PR 到临时隔离 worktree...")
 	ctxF, cancelF := context.WithTimeout(context.Background(), 90*time.Second)
 	_, fErrOut, fErr := runCmd(ctxF, repoDir, "", gitBin, "fetch", "origin", baseRef, fmt.Sprintf("pull/%d/head", pr.Number))
 	cancelF()
@@ -278,6 +286,7 @@ func (b *Bot) runLocalCheck(cfg Config, repo string, pr GHPR) (bool, string) {
 			extraEnv = append(extraEnv, "JAVA_HOME="+jdk17, "PATH="+filepath.Join(jdk17, "bin")+":"+os.Getenv("PATH"))
 		}
 		b.log(fmt.Sprintf("🔨 [%s#%d] 启动本机 Maven 并行编译检查...", short, pr.Number))
+		report("本机 Maven 并行 test-compile（全模块）...")
 		ctxM1, cancelM1 := context.WithTimeout(context.Background(), 8*time.Minute)
 		out1, err1Out, err1 := runCmdWithEnv(ctxM1, tmpWT, extraEnv, mvnBin, "-B", "-ntp", "-T", "1C", "test-compile")
 		cancelM1()
@@ -285,6 +294,7 @@ func (b *Bot) runLocalCheck(cfg Config, repo string, pr GHPR) (bool, string) {
 			tail := lastNonEmptyLines(out1+"\n"+err1Out, 8)
 			return false, "本机 Maven test-compile 失败：" + truncate(tail, 260)
 		}
+		report(fmt.Sprintf("test-compile 通过（%ds），正在打包部署模块...", int(time.Since(startAt).Seconds())))
 		ctxM2, cancelM2 := context.WithTimeout(context.Background(), 8*time.Minute)
 		out2, err2Out, err2 := runCmdWithEnv(ctxM2, tmpWT, extraEnv, mvnBin, "-B", "-ntp", "-T", "1C",
 			"-pl", "ruoyi-admin,ruoyi-modules/ruoyi-ai-mcp,ruoyi-extend/ruoyi-edge-gateway", "-am", "package", "-DskipTests")
@@ -304,6 +314,7 @@ func (b *Bot) runLocalCheck(cfg Config, repo string, pr GHPR) (bool, string) {
 	ctxG, cancelG := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancelG()
 	for _, sub := range [][]string{{"build", "./..."}, {"vet", "./..."}, {"test", "./..."}} {
+		report(fmt.Sprintf("本机运行 go %s ./...（已用 %ds）", sub[0], int(time.Since(startAt).Seconds())))
 		outG, errGOut, errG := runCmd(ctxG, tmpWT, "", goBin, sub...)
 		if errG != nil {
 			tail := lastNonEmptyLines(outG+"\n"+errGOut, 8)
@@ -328,20 +339,28 @@ func lastNonEmptyLines(s string, maxLines int) string {
 }
 
 // runPreMergeGates runs synchronous migration hard gate + local CI check right before merging.
-func (b *Bot) runPreMergeGates(cfg Config, gh, repo string, pr GHPR) (bool, string) {
+func (b *Bot) runPreMergeGates(cfg Config, gh, repo string, pr GHPR, onProgress ...func(string)) (bool, string) {
+	var cb func(string)
+	if len(onProgress) > 0 {
+		cb = onProgress[0]
+	}
+	if cb != nil {
+		cb("核验数据库迁移硬门禁...")
+	}
 	if okMig, migMsg := b.checkMigrationAuditGate(cfg, gh, repo, pr); !okMig {
 		b.log(fmt.Sprintf("🛑 %s#%d %s", shortRepoName(repo), pr.Number, migMsg))
 		notifyMac("🛑 迁移门禁未通过", fmt.Sprintf("%s#%d", shortRepoName(repo), pr.Number), migMsg, "Basso")
 		b.addDecision(repo, pr, "migration_gate", migMsg, migMsg, nil)
 		return false, migMsg
 	}
-	if okCI, ciMsg := b.runLocalCheck(cfg, repo, pr); !okCI {
+	if okCI, ciMsg := b.runLocalCheck(cfg, repo, pr, cb); !okCI {
 		b.log(fmt.Sprintf("❌ %s#%d %s", shortRepoName(repo), pr.Number, ciMsg))
 		notifyMac("❌ 本机 CI 检查失败", fmt.Sprintf("%s#%d", shortRepoName(repo), pr.Number), ciMsg, "Basso")
 		b.addDecision(repo, pr, "local_ci_failed", ciMsg, ciMsg, nil)
 		return false, ciMsg
+	} else {
+		return true, ciMsg
 	}
-	return true, "本机门禁与编译检查均通过"
 }
 
 // scheduleCodeupSync debounces koklam-plus develop pushes to Codeup (5 min) to batch consecutive merges.
@@ -353,6 +372,7 @@ func (b *Bot) scheduleCodeupSync(cfg Config, repo, baseBranch string) {
 	if b.codeupSyncTimer != nil {
 		b.codeupSyncTimer.Stop()
 	}
+	b.codeupSyncAt = time.Now().Add(5 * time.Minute)
 	b.codeupSyncTimer = time.AfterFunc(5*time.Minute, func() {
 		b.syncCodeupNow(b.reloadConfig())
 	})
@@ -361,6 +381,13 @@ func (b *Bot) scheduleCodeupSync(cfg Config, repo, baseBranch string) {
 }
 
 func (b *Bot) syncCodeupNow(cfg Config) (bool, string) {
+	b.mu.Lock()
+	if b.codeupSyncTimer != nil {
+		b.codeupSyncTimer.Stop()
+		b.codeupSyncTimer = nil
+	}
+	b.codeupSyncAt = time.Time{}
+	b.mu.Unlock()
 	repo := "koklam-saas/koklam-plus"
 	repoDir := b.getLocalRepoDir(cfg, repo)
 	if repoDir == "" {

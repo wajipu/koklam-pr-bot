@@ -158,6 +158,7 @@ struct BotSnapshot: Codable, Equatable, Sendable {
     let resolved_decisions: [ResolvedDecision]?
     let chat_messages: [ChatMessageItem]?
     let timeline_events: [TimelineEventItem]?
+    let codeup_sync_pending_sec: Int?
 }
 
 struct PipelineStep: Codable, Equatable, Sendable {
@@ -322,6 +323,7 @@ final class BotStore: ObservableObject {
     @Published var resolvedDecisions: [ResolvedDecision] = []
     @Published var chatMessages: [ChatMessageItem] = []
     @Published var timelineEvents: [TimelineEventItem] = []
+    @Published var codeupSyncPendingSec: Int = 0
     @Published var toastMessage: String?
     @Published var lastError: String?
 
@@ -513,6 +515,8 @@ final class BotStore: ObservableObject {
         if chatMessages != chats { chatMessages = chats }
         let evs = d.timeline_events ?? []
         if timelineEvents != evs { timelineEvents = evs }
+        let cSec = d.codeup_sync_pending_sec ?? 0
+        if codeupSyncPendingSec != cSec { codeupSyncPendingSec = cSec }
     }
 
     func sendChat(_ text: String) {
@@ -3561,12 +3565,29 @@ struct MainStreamWindowView: View {
                 .overlay(Capsule().strokeBorder(Color.white.opacity(0.11), lineWidth: 0.7))
             }
 
-            // Quick prompt chips + today token usage
+            // Quick prompt chips + Beta sync countdown + today token usage
             HStack(spacing: 8) {
                 quickChip("open 都看下吧")
+                quickChip("🚀 同步 Beta")
                 quickChip("📦 打包收银机")
-                quickChip("扫描新 PR")
-                if let firstDec = store.pendingDecisions.first {
+                if store.codeupSyncPendingSec > 0 {
+                    Button {
+                        selectedSegment = .running
+                        store.sendChat("同步 Beta")
+                    } label: {
+                        HStack(spacing: 4) {
+                            Circle().fill(Color.cyan).frame(width: 5.5, height: 5.5)
+                            Text("Beta \(formatDuration(store.codeupSyncPendingSec)) · 立即推")
+                                .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                        }
+                        .foregroundStyle(.cyan)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3.5)
+                        .background(Color.cyan.opacity(0.14), in: Capsule())
+                        .overlay(Capsule().strokeBorder(Color.cyan.opacity(0.35), lineWidth: 0.7))
+                    }
+                    .buttonStyle(.plain)
+                } else if let firstDec = store.pendingDecisions.first {
                     quickChip("授权新开会话修复 #\(firstDec.number)")
                 }
                 Spacer()

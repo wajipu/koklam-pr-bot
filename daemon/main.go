@@ -527,6 +527,7 @@ type Snapshot struct {
 	ResolvedDecisions []ResolvedDecision `json:"resolved_decisions"`
 	ChatMessages      []ChatMessage      `json:"chat_messages"`
 	TimelineEvents    []TimelineEvent    `json:"timeline_events"`
+	CodeupSyncInSec   int                `json:"codeup_sync_pending_sec"`
 }
 
 type reviewJob struct {
@@ -567,6 +568,7 @@ type Bot struct {
 	appTokens       map[string]cachedInstallToken
 	localCheckMu    sync.Mutex
 	codeupSyncTimer *time.Timer
+	codeupSyncAt    time.Time
 
 	wakeScan chan struct{}
 	jobCh    chan reviewJob
@@ -2675,7 +2677,14 @@ func (b *Bot) executeReview(workerID int, job reviewJob) {
 		prAll := pr.Body + "\n" + pr.Title
 		if verdict == "PASS" && boolDefault(cfg.AutoMerge, true) && !pr.IsDraft && !noMergeRe.MatchString(prAll) {
 			startStep("本机门禁与编译", "执行本机迁移硬门禁与隔离编译检查...")
-			if okGate, gateMsg := b.runPreMergeGates(cfg, gh, repo, pr); !okGate {
+			if okGate, gateMsg := b.runPreMergeGates(cfg, gh, repo, pr, func(msg string) {
+				appendLive(msg)
+				b.mu.Lock()
+				if cur, ok := b.activeTasks[job.StateKey]; ok {
+					cur.Stage = msg
+				}
+				b.mu.Unlock()
+			}); !okGate {
 				mergeNote = gateMsg
 				finishStep("failed", gateMsg)
 				b.log(fmt.Sprintf("[Worker #%d] 🛑 %s#%d %s", workerID, short, pr.Number, gateMsg))
@@ -3032,6 +3041,13 @@ func (b *Bot) snapshot() Snapshot {
 	events := make([]TimelineEvent, len(b.state.TimelineEvents))
 	copy(events, b.state.TimelineEvents)
 	today := time.Now().Format("2006-01-02")
+	codeupIn := 0
+	if !b.codeupSyncAt.IsZero() {
+		rem := int(time.Until(b.codeupSyncAt).Seconds())
+		if rem > 0 {
+			codeupIn = rem
+		}
+	}
 	return Snapshot{
 		Status:            status,
 		Paused:            b.paused,
@@ -3052,6 +3068,7 @@ func (b *Bot) snapshot() Snapshot {
 		ResolvedDecisions: resDecs,
 		ChatMessages:      chats,
 		TimelineEvents:    events,
+		CodeupSyncInSec:   codeupIn,
 	}
 }
 
@@ -3258,6 +3275,15 @@ func main() {
 				writeJSON(w, 200, map[string]any{"ok": true, "message": msg})
 				return
 			}
+		}
+
+		// 0.5 Trigger immediate Beta (Codeup) sync
+		if strings.Contains(lower, "同步 beta") || strings.Contains(lower, "同步beta") || strings.Contains(lower, "同步 codeup") || strings.Contains(lower, "同步codeup") {
+			go bot.syncCodeupNow(bot.reloadConfig())
+			msg := "已触发立即同步 `koklam-plus develop` 到 Codeup，完成后会通知并触发云效 Beta 部署。"
+			bot.appendChat("assistant", msg, "Beta 同步")
+			writeJSON(w, 200, map[string]any{"ok": true, "message": msg})
+			return
 		}
 
 		// 2. Scan / review all Open PRs

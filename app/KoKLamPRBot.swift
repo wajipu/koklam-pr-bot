@@ -2408,6 +2408,12 @@ struct MainStreamWindowView: View {
     @State private var showOpenPRsSheet = false
     @State private var showLogsSheet = false
     @State private var showSettings = false
+    @State private var showAllChat = false
+    @State private var timelinePage = 0
+    @State private var historyPage = 0
+
+    private let timelinePageSize = 8
+    private let historyPageSize = 10
 
     private let bgColor = Color(red: 0.082, green: 0.090, blue: 0.110)
     private let cardColor = Color(red: 0.118, green: 0.129, blue: 0.157)
@@ -2633,10 +2639,37 @@ struct MainStreamWindowView: View {
                     .padding(.vertical, 64)
                 }
 
-                // 2. Chat conversation bubbles (oldest -> newest)
+                // 2. Chat conversation bubbles (compact: latest 4 by default, expandable)
                 if !store.chatMessages.isEmpty {
-                    VStack(alignment: .leading, spacing: 12) {
-                        ForEach(store.chatMessages.suffix(20)) { msg in
+                    let allChat = Array(store.chatMessages.suffix(30))
+                    let hiddenCount = max(0, allChat.count - 4)
+                    let visibleChat = showAllChat ? allChat : Array(allChat.suffix(4))
+                    VStack(alignment: .leading, spacing: 10) {
+                        if hiddenCount > 0 {
+                            HStack {
+                                Spacer()
+                                Button {
+                                    withAnimation(.easeInOut(duration: 0.15)) {
+                                        showAllChat.toggle()
+                                    }
+                                } label: {
+                                    HStack(spacing: 4) {
+                                        Image(systemName: showAllChat ? "chevron.up" : "clock.arrow.circlepath")
+                                            .font(.system(size: 10))
+                                        Text(showAllChat ? "收起较早对话" : "查看更早对话（\(hiddenCount) 条）")
+                                            .font(.system(size: 11, weight: .medium))
+                                    }
+                                    .foregroundStyle(.white.opacity(0.5))
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 4)
+                                    .background(Color.white.opacity(0.05), in: Capsule())
+                                }
+                                .buttonStyle(.plain)
+                                Spacer()
+                            }
+                        }
+
+                        ForEach(visibleChat) { msg in
                             if msg.role == "user" {
                                 HStack {
                                     Spacer(minLength: 100)
@@ -2644,7 +2677,7 @@ struct MainStreamWindowView: View {
                                         .font(.system(size: 13))
                                         .foregroundStyle(.white.opacity(0.92))
                                         .padding(.horizontal, 14)
-                                        .padding(.vertical, 9)
+                                        .padding(.vertical, 8)
                                         .background(bubbleColor, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                                         .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Color.white.opacity(0.08), lineWidth: 0.7))
                                 }
@@ -2659,9 +2692,9 @@ struct MainStreamWindowView: View {
                                         if let badge = msg.badge, !badge.isEmpty {
                                             taskPill(badge, dotColor: .cyan)
                                         }
-                                        Text(msg.text)
+                                        markdownText(msg.text)
                                             .font(.system(size: 13))
-                                            .foregroundStyle(.white.opacity(0.84))
+                                            .foregroundStyle(.white.opacity(0.86))
                                             .textSelection(.enabled)
                                     }
                                     Spacer()
@@ -2723,17 +2756,49 @@ struct MainStreamWindowView: View {
                     }
                 }
 
-                // 4.5 Chronological Orca Activity Timeline (Started -> 评审完成 -> 修复中 -> 修复完成)
+                // 4.5 Chronological Orca Activity Timeline (newest first, paginated)
                 if !store.timelineEvents.isEmpty {
+                    let orderedEvents = Array(store.timelineEvents.reversed())
+                    let totalTimelinePages = max(1, (orderedEvents.count + timelinePageSize - 1) / timelinePageSize)
+                    let safeTimelinePage = min(max(0, timelinePage), totalTimelinePages - 1)
+                    let tStart = safeTimelinePage * timelinePageSize
+                    let tEnd = min(orderedEvents.count, tStart + timelinePageSize)
+                    let pageEvents = Array(orderedEvents[tStart..<tEnd])
+
                     VStack(alignment: .leading, spacing: 7) {
-                        ForEach(store.timelineEvents.suffix(30)) { ev in
+                        HStack(spacing: 8) {
+                            Image(systemName: "bolt.horizontal.circle")
+                                .font(.system(size: 12))
+                                .foregroundStyle(.white.opacity(0.5))
+                            Text("动态时间线（\(orderedEvents.count)）")
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(.white.opacity(0.5))
+                            Spacer()
+                            if totalTimelinePages > 1 {
+                                paginationBar(
+                                    page: safeTimelinePage,
+                                    totalPages: totalTimelinePages,
+                                    onPrev: { timelinePage = max(0, safeTimelinePage - 1) },
+                                    onNext: { timelinePage = min(totalTimelinePages - 1, safeTimelinePage + 1) }
+                                )
+                            }
+                        }
+                        Divider().overlay(Color.white.opacity(0.07))
+
+                        ForEach(pageEvents) { ev in
                             timelineEventRow(ev)
                         }
                     }
                 }
 
-                // 5. Completed History Stream (compact expandable Orca rows)
+                // 5. Completed History Stream (compact expandable Orca rows, paginated)
                 if !store.history.isEmpty {
+                    let totalHistoryPages = max(1, (store.history.count + historyPageSize - 1) / historyPageSize)
+                    let safeHistoryPage = min(max(0, historyPage), totalHistoryPages - 1)
+                    let hStart = safeHistoryPage * historyPageSize
+                    let hEnd = min(store.history.count, hStart + historyPageSize)
+                    let pageHistory = Array(store.history[hStart..<hEnd])
+
                     VStack(alignment: .leading, spacing: 8) {
                         HStack(spacing: 8) {
                             Image(nsImage: NSApp.applicationIconImage)
@@ -2744,10 +2809,18 @@ struct MainStreamWindowView: View {
                                 .font(.system(size: 12, weight: .medium))
                                 .foregroundStyle(.white.opacity(0.5))
                             Spacer()
+                            if totalHistoryPages > 1 {
+                                paginationBar(
+                                    page: safeHistoryPage,
+                                    totalPages: totalHistoryPages,
+                                    onPrev: { historyPage = max(0, safeHistoryPage - 1) },
+                                    onNext: { historyPage = min(totalHistoryPages - 1, safeHistoryPage + 1) }
+                                )
+                            }
                         }
                         Divider().overlay(Color.white.opacity(0.07))
 
-                        ForEach(store.history.prefix(25)) { item in
+                        ForEach(pageHistory) { item in
                             historyStreamRow(item)
                         }
                     }
@@ -2782,6 +2855,45 @@ struct MainStreamWindowView: View {
     }
 
     // MARK: - Stream Row Components
+
+    private func markdownText(_ raw: String) -> Text {
+        if let attr = try? AttributedString(
+            markdown: raw,
+            options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)
+        ) {
+            return Text(attr)
+        }
+        return Text(raw)
+    }
+
+    private func paginationBar(page: Int, totalPages: Int, onPrev: @escaping () -> Void, onNext: @escaping () -> Void) -> some View {
+        HStack(spacing: 6) {
+            Button(action: onPrev) {
+                Image(systemName: "chevron.left")
+                    .font(.system(size: 10, weight: .semibold))
+                    .frame(width: 20, height: 20)
+                    .background(Color.white.opacity(page > 0 ? 0.08 : 0.03), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(.white.opacity(page > 0 ? 0.85 : 0.25))
+            .disabled(page <= 0)
+
+            Text("\(page + 1) / \(totalPages)")
+                .font(.system(size: 11, design: .monospaced))
+                .foregroundStyle(.white.opacity(0.62))
+                .frame(minWidth: 36)
+
+            Button(action: onNext) {
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 10, weight: .semibold))
+                    .frame(width: 20, height: 20)
+                    .background(Color.white.opacity(page + 1 < totalPages ? 0.08 : 0.03), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(.white.opacity(page + 1 < totalPages ? 0.85 : 0.25))
+            .disabled(page + 1 >= totalPages)
+        }
+    }
 
     private func activeTaskRow(_ t: ActiveTask) -> some View {
         let isExp = expandedIDs.contains("act-\(t.id)")
@@ -2881,7 +2993,7 @@ struct MainStreamWindowView: View {
                 Spacer()
             }
 
-            Text(dec.question)
+            markdownText(dec.question)
                 .font(.system(size: 13.5, weight: .semibold))
                 .foregroundStyle(.white.opacity(0.95))
                 .textSelection(.enabled)

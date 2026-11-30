@@ -2826,10 +2826,17 @@ struct MainStreamWindowView: View {
                     }
                 }
 
-                // 6. Resolved Decisions (compact Orca reply records)
-                if !store.resolvedDecisions.isEmpty {
+                // 6. Resolved Decisions (only show while that PR's session/task is still running; disappear once finished)
+                let runningPRKeys: Set<String> = Set(
+                    store.activeTasks.map { "\($0.repo)#\($0.number)" } +
+                    store.pendingQueue.map { "\($0.repo)#\($0.number)" }
+                )
+                let activeResolvedDecisions = store.resolvedDecisions.filter { r in
+                    runningPRKeys.contains("\(r.repo)#\(r.number)")
+                }
+                if !activeResolvedDecisions.isEmpty {
                     VStack(alignment: .leading, spacing: 8) {
-                        ForEach(store.resolvedDecisions.prefix(6)) { r in
+                        ForEach(activeResolvedDecisions.prefix(6)) { r in
                             HStack {
                                 Spacer(minLength: 120)
                                 VStack(alignment: .trailing, spacing: 4) {

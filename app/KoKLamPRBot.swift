@@ -2403,7 +2403,17 @@ struct MainStreamWindowView: View {
     @ObservedObject var store: BotStore
     var isPopover: Bool = true
     var onPopOut: (() -> Void)? = nil
+    enum StreamSegment: String, CaseIterable, Identifiable {
+        case running = "进行中"
+        case timeline = "动态"
+        case history = "评审记录"
+        var id: String { rawValue }
+    }
+
     @State private var inputText = ""
+    @State private var selectedSegment: StreamSegment = .running
+    @State private var selectedTimelineDay: String = "ALL"
+    @State private var selectedHistoryDay: String = "ALL"
     @State private var expandedIDs: Set<String> = []
     @State private var showOpenPRsSheet = false
     @State private var showLogsSheet = false
@@ -2412,8 +2422,8 @@ struct MainStreamWindowView: View {
     @State private var timelinePage = 0
     @State private var historyPage = 0
 
-    private let timelinePageSize = 8
-    private let historyPageSize = 10
+    private let timelinePageSize = 10
+    private let historyPageSize = 12
 
     private let bgColor = Color(red: 0.082, green: 0.090, blue: 0.110)
     private let cardColor = Color(red: 0.118, green: 0.129, blue: 0.157)
@@ -2428,6 +2438,8 @@ struct MainStreamWindowView: View {
                 Divider().overlay(Color.white.opacity(0.07))
 
                 if store.connected {
+                    segmentBar
+                    Divider().overlay(Color.white.opacity(0.07))
                     streamBody
                     Divider().overlay(Color.white.opacity(0.07))
                     bottomComposer
@@ -2613,269 +2625,430 @@ struct MainStreamWindowView: View {
         return "待命"
     }
 
+    // MARK: - Segmented Control Bar
+
+    private var segmentBar: some View {
+        let activeBadge = store.activeTasks.count + store.pendingQueue.count + store.pendingDecisions.count
+        return HStack(spacing: 6) {
+            ForEach(StreamSegment.allCases) { seg in
+                let isSelected = selectedSegment == seg
+                let badgeCount: Int = {
+                    switch seg {
+                    case .running: return activeBadge
+                    case .timeline: return store.timelineEvents.count
+                    case .history: return store.history.count
+                    }
+                }()
+                Button {
+                    withAnimation(.easeInOut(duration: 0.14)) {
+                        selectedSegment = seg
+                    }
+                } label: {
+                    HStack(spacing: 5) {
+                        Text(seg.rawValue)
+                            .font(.system(size: 12, weight: isSelected ? .semibold : .medium))
+                        if badgeCount > 0 {
+                            Text("\(badgeCount)")
+                                .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1)
+                                .background(
+                                    (seg == .running && activeBadge > 0)
+                                        ? Color.orange.opacity(isSelected ? 0.35 : 0.22)
+                                        : Color.white.opacity(isSelected ? 0.14 : 0.07),
+                                    in: Capsule()
+                                )
+                                .foregroundStyle((seg == .running && activeBadge > 0) ? Color.orange : .white.opacity(isSelected ? 0.9 : 0.55))
+                        }
+                    }
+                    .foregroundStyle(.white.opacity(isSelected ? 0.95 : 0.52))
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 6)
+                    .background(
+                        isSelected ? Color.white.opacity(0.11) : Color.clear,
+                        in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    )
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(3)
+        .background(Color.white.opacity(0.045), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(Color.white.opacity(0.07), lineWidth: 0.7))
+        .padding(.horizontal, isPopover ? 16 : 24)
+        .padding(.vertical, 8)
+    }
+
     // MARK: - Unified Orca Stream Body
 
     private var streamBody: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 18) {
-                // 1. Empty state welcome
-                if store.chatMessages.isEmpty && store.activeTasks.isEmpty && store.pendingDecisions.isEmpty && store.history.isEmpty {
-                    VStack(spacing: 12) {
-                        Image(nsImage: NSApp.applicationIconImage)
-                            .resizable()
-                            .frame(width: 44, height: 44)
-                            .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
-                            .opacity(0.85)
-                        Text("KoKLam PR 评审已就绪")
-                            .font(.system(size: 15, weight: .semibold))
-                            .foregroundStyle(.white.opacity(0.88))
-                        Text("当前监听 \(store.openPRs.count) 个 Open PR。你可以在下方直接说「open 都看下吧」，或在 GitHub PR 评论区 @koklam-pr-bot。")
-                            .font(.system(size: 12.5))
-                            .foregroundStyle(.white.opacity(0.5))
-                            .multilineTextAlignment(.center)
-                            .frame(maxWidth: 460)
-                    }
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 64)
-                }
-
-                // 2. Chat conversation bubbles (compact: latest 4 by default, expandable)
-                if !store.chatMessages.isEmpty {
-                    let allChat = Array(store.chatMessages.suffix(30))
-                    let hiddenCount = max(0, allChat.count - 4)
-                    let visibleChat = showAllChat ? allChat : Array(allChat.suffix(4))
-                    VStack(alignment: .leading, spacing: 10) {
-                        if hiddenCount > 0 {
-                            HStack {
-                                Spacer()
-                                Button {
-                                    withAnimation(.easeInOut(duration: 0.15)) {
-                                        showAllChat.toggle()
-                                    }
-                                } label: {
-                                    HStack(spacing: 4) {
-                                        Image(systemName: showAllChat ? "chevron.up" : "clock.arrow.circlepath")
-                                            .font(.system(size: 10))
-                                        Text(showAllChat ? "收起较早对话" : "查看更早对话（\(hiddenCount) 条）")
-                                            .font(.system(size: 11, weight: .medium))
-                                    }
-                                    .foregroundStyle(.white.opacity(0.5))
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 4)
-                                    .background(Color.white.opacity(0.05), in: Capsule())
-                                }
-                                .buttonStyle(.plain)
-                                Spacer()
-                            }
-                        }
-
-                        ForEach(visibleChat) { msg in
-                            if msg.role == "user" {
-                                HStack {
-                                    Spacer(minLength: 100)
-                                    Text(msg.text)
-                                        .font(.system(size: 13))
-                                        .foregroundStyle(.white.opacity(0.92))
-                                        .padding(.horizontal, 14)
-                                        .padding(.vertical, 8)
-                                        .background(bubbleColor, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                                        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Color.white.opacity(0.08), lineWidth: 0.7))
-                                }
-                            } else {
-                                HStack(alignment: .top, spacing: 10) {
-                                    Image(nsImage: NSApp.applicationIconImage)
-                                        .resizable()
-                                        .frame(width: 20, height: 20)
-                                        .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
-                                        .padding(.top, 1)
-                                    VStack(alignment: .leading, spacing: 4) {
-                                        if let badge = msg.badge, !badge.isEmpty {
-                                            taskPill(badge, dotColor: .cyan)
-                                        }
-                                        markdownText(msg.text)
-                                            .font(.system(size: 13))
-                                            .foregroundStyle(.white.opacity(0.86))
-                                            .textSelection(.enabled)
-                                    }
-                                    Spacer()
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // 3. Active & Queued Work Block (exact Orca style!)
-                if !store.activeTasks.isEmpty || !store.pendingQueue.isEmpty {
-                    VStack(alignment: .leading, spacing: 10) {
-                        HStack(spacing: 8) {
-                            Image(nsImage: NSApp.applicationIconImage)
-                                .resizable()
-                                .frame(width: 20, height: 20)
-                                .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
-                            let maxElapsed = store.activeTasks.map(\.elapsed_sec).max() ?? 0
-                            Text("工作中 · \(store.activeTasks.count) 个任务 · \(formatDuration(maxElapsed))")
-                                .font(.system(size: 12.5, weight: .medium))
-                                .foregroundStyle(.white.opacity(0.65))
-                            Spacer()
-                        }
-
-                        Divider().overlay(Color.white.opacity(0.08))
-
-                        ForEach(store.activeTasks) { t in
-                            activeTaskRow(t)
-                        }
-
-                        ForEach(store.pendingQueue) { q in
-                            HStack(spacing: 8) {
-                                Image(systemName: "clock")
-                                    .font(.system(size: 11.5))
-                                    .foregroundStyle(.white.opacity(0.4))
-                                Text("Queued")
-                                    .font(.system(size: 12.5, weight: .medium))
-                                    .foregroundStyle(.white.opacity(0.55))
-                                Text("PR 评审")
-                                    .font(.system(size: 12.5, weight: .semibold))
-                                    .foregroundStyle(.white.opacity(0.75))
-                                Text("\(q.displayRepo)#\(q.number) · \(q.title)")
-                                    .font(.system(size: 12.5))
-                                    .foregroundStyle(.white.opacity(0.5))
-                                    .lineLimit(1)
-                                Spacer()
-                            }
-                            .padding(.vertical, 2)
-                        }
-                    }
-                }
-
-                // 4. Inline Pending Decisions (Orca style — right in the stream!)
-                if !store.pendingDecisions.isEmpty {
-                    VStack(alignment: .leading, spacing: 14) {
-                        ForEach(store.pendingDecisions) { dec in
-                            inlineDecisionCard(dec)
-                        }
-                    }
-                }
-
-                // 4.5 Chronological Orca Activity Timeline (newest first, paginated + grouped by day)
-                if !store.timelineEvents.isEmpty {
-                    let orderedEvents = Array(store.timelineEvents.reversed())
-                    let totalTimelinePages = max(1, (orderedEvents.count + timelinePageSize - 1) / timelinePageSize)
-                    let safeTimelinePage = min(max(0, timelinePage), totalTimelinePages - 1)
-                    let tStart = safeTimelinePage * timelinePageSize
-                    let tEnd = min(orderedEvents.count, tStart + timelinePageSize)
-                    let pageEvents = Array(orderedEvents[tStart..<tEnd])
-                    let eventDayTotals = Dictionary(grouping: orderedEvents) { dayKey(from: $0.at) }
-                    let eventDayGroups = groupByDayOrdered(pageEvents) { dayKey(from: $0.at) }
-
-                    VStack(alignment: .leading, spacing: 8) {
-                        HStack(spacing: 8) {
-                            Image(systemName: "bolt.horizontal.circle")
-                                .font(.system(size: 12))
-                                .foregroundStyle(.white.opacity(0.5))
-                            Text("动态时间线 · 共 \(orderedEvents.count) 条")
-                                .font(.system(size: 12, weight: .medium))
-                                .foregroundStyle(.white.opacity(0.55))
-                            Spacer()
-                            if totalTimelinePages > 1 {
-                                paginationBar(
-                                    page: safeTimelinePage,
-                                    totalPages: totalTimelinePages,
-                                    onPrev: { timelinePage = max(0, safeTimelinePage - 1) },
-                                    onNext: { timelinePage = min(totalTimelinePages - 1, safeTimelinePage + 1) }
-                                )
-                            }
-                        }
-                        Divider().overlay(Color.white.opacity(0.07))
-
-                        ForEach(eventDayGroups, id: \.day) { grp in
-                            let dayTotal = eventDayTotals[grp.day]?.count ?? grp.items.count
-                            daySectionHeader(day: grp.day, statsText: "共 \(dayTotal) 条动态")
-                            ForEach(grp.items) { ev in
-                                timelineEventRow(ev)
-                            }
-                        }
-                    }
-                }
-
-                // 5. Completed History Stream (paginated + grouped by day with daily totals)
-                if !store.history.isEmpty {
-                    let totalHistoryPages = max(1, (store.history.count + historyPageSize - 1) / historyPageSize)
-                    let safeHistoryPage = min(max(0, historyPage), totalHistoryPages - 1)
-                    let hStart = safeHistoryPage * historyPageSize
-                    let hEnd = min(store.history.count, hStart + historyPageSize)
-                    let pageHistory = Array(store.history[hStart..<hEnd])
-                    let historyDayTotals = Dictionary(grouping: store.history) { dayKey(from: $0.finished_at) }
-                    let historyDayGroups = groupByDayOrdered(pageHistory) { dayKey(from: $0.finished_at) }
-                    let allMerged = store.history.filter { ($0.merged ?? false) || $0.outcome == "merged" }.count
-
-                    VStack(alignment: .leading, spacing: 8) {
-                        HStack(spacing: 8) {
-                            Image(nsImage: NSApp.applicationIconImage)
-                                .resizable()
-                                .frame(width: 18, height: 18)
-                                .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
-                            Text("评审记录 · 共 \(store.history.count) 次（已合并 \(allMerged)）")
-                                .font(.system(size: 12, weight: .medium))
-                                .foregroundStyle(.white.opacity(0.55))
-                            Spacer()
-                            if totalHistoryPages > 1 {
-                                paginationBar(
-                                    page: safeHistoryPage,
-                                    totalPages: totalHistoryPages,
-                                    onPrev: { historyPage = max(0, safeHistoryPage - 1) },
-                                    onNext: { historyPage = min(totalHistoryPages - 1, safeHistoryPage + 1) }
-                                )
-                            }
-                        }
-                        Divider().overlay(Color.white.opacity(0.07))
-
-                        ForEach(historyDayGroups, id: \.day) { grp in
-                            let fullDayItems = historyDayTotals[grp.day] ?? grp.items
-                            let mergedCnt = fullDayItems.filter { ($0.merged ?? false) || $0.outcome == "merged" }.count
-                            let passCnt = fullDayItems.filter { !($0.merged ?? false) && $0.verdict == "PASS" }.count
-                            let changeCnt = fullDayItems.filter { $0.verdict == "CHANGES_REQUESTED" || $0.verdict == "NEEDS_DECISION" }.count
-                            let dayStats = buildHistoryDayStats(total: fullDayItems.count, merged: mergedCnt, passed: passCnt, changes: changeCnt)
-                            daySectionHeader(day: grp.day, statsText: dayStats)
-                            ForEach(grp.items) { item in
-                                historyStreamRow(item)
-                            }
-                        }
-                    }
-                }
-
-                // 6. Resolved Decisions (only show while that PR's session/task is still running; disappear once finished)
-                let runningPRKeys: Set<String> = Set(
-                    store.activeTasks.map { "\($0.repo)#\($0.number)" } +
-                    store.pendingQueue.map { "\($0.repo)#\($0.number)" }
-                )
-                let activeResolvedDecisions = store.resolvedDecisions.filter { r in
-                    runningPRKeys.contains("\(r.repo)#\(r.number)")
-                }
-                if !activeResolvedDecisions.isEmpty {
-                    VStack(alignment: .leading, spacing: 8) {
-                        ForEach(activeResolvedDecisions.prefix(6)) { r in
-                            HStack {
-                                Spacer(minLength: 120)
-                                VStack(alignment: .trailing, spacing: 4) {
-                                    taskPill("\(r.displayRepo)#\(r.number) · \(r.title)", dotColor: .yellow)
-                                    Text(r.reply_text)
-                                        .font(.system(size: 12.5))
-                                        .foregroundStyle(.white.opacity(0.9))
-                                }
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 8)
-                                .background(bubbleColor, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-                                .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).strokeBorder(Color.white.opacity(0.08), lineWidth: 0.7))
-                            }
-                        }
-                    }
+            VStack(alignment: .leading, spacing: 16) {
+                switch selectedSegment {
+                case .running:
+                    runningSegmentBody
+                case .timeline:
+                    timelineSegmentBody
+                case .history:
+                    historySegmentBody
                 }
             }
             .frame(maxWidth: 780, alignment: .leading)
             .padding(.horizontal, isPopover ? 16 : 28)
-            .padding(.vertical, 16)
+            .padding(.vertical, 14)
             .frame(maxWidth: .infinity)
         }
+    }
+
+    @ViewBuilder
+    private var runningSegmentBody: some View {
+        let runningPRKeys: Set<String> = Set(
+            store.activeTasks.map { "\($0.repo)#\($0.number)" } +
+            store.pendingQueue.map { "\($0.repo)#\($0.number)" }
+        )
+        let activeResolvedDecisions = store.resolvedDecisions.filter { r in
+            runningPRKeys.contains("\(r.repo)#\(r.number)")
+        }
+
+        // 1. Active & Queued Work Block
+        if !store.activeTasks.isEmpty || !store.pendingQueue.isEmpty {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 8) {
+                    Image(nsImage: NSApp.applicationIconImage)
+                        .resizable()
+                        .frame(width: 20, height: 20)
+                        .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                    let maxElapsed = store.activeTasks.map(\.elapsed_sec).max() ?? 0
+                    Text("工作中 · \(store.activeTasks.count) 个任务 · \(formatDuration(maxElapsed))")
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(.white.opacity(0.7))
+                    Spacer()
+                }
+                Divider().overlay(Color.white.opacity(0.08))
+
+                ForEach(store.activeTasks) { t in
+                    activeTaskRow(t)
+                }
+
+                ForEach(store.pendingQueue) { q in
+                    HStack(spacing: 8) {
+                        Image(systemName: "clock")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(.white.opacity(0.4))
+                        Text("Queued")
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundStyle(.white.opacity(0.55))
+                        Text("PR 评审")
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundStyle(.white.opacity(0.75))
+                        Text("\(q.displayRepo)#\(q.number) · \(q.title)")
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(.white.opacity(0.5))
+                            .lineLimit(1)
+                        Spacer()
+                    }
+                    .padding(.vertical, 2)
+                }
+            }
+        }
+
+        // 2. Inline Pending Decisions
+        if !store.pendingDecisions.isEmpty {
+            VStack(alignment: .leading, spacing: 14) {
+                ForEach(store.pendingDecisions) { dec in
+                    inlineDecisionCard(dec)
+                }
+            }
+        }
+
+        // 3. Active Resolved Decisions (disappear once session ends)
+        if !activeResolvedDecisions.isEmpty {
+            VStack(alignment: .leading, spacing: 8) {
+                ForEach(activeResolvedDecisions.prefix(6)) { r in
+                    HStack {
+                        Spacer(minLength: 120)
+                        VStack(alignment: .trailing, spacing: 4) {
+                            taskPill("\(r.displayRepo)#\(r.number) · \(r.title)", dotColor: .yellow)
+                            Text(r.reply_text)
+                                .font(.system(size: 12.5))
+                                .foregroundStyle(.white.opacity(0.9))
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        .background(bubbleColor, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).strokeBorder(Color.white.opacity(0.08), lineWidth: 0.7))
+                    }
+                }
+            }
+        }
+
+        // 4. Recent Chat Command Bubbles (latest 4 by default, expandable)
+        if !store.chatMessages.isEmpty {
+            let allChat = Array(store.chatMessages.suffix(30))
+            let hiddenCount = max(0, allChat.count - 4)
+            let visibleChat = showAllChat ? allChat : Array(allChat.suffix(4))
+            VStack(alignment: .leading, spacing: 10) {
+                if hiddenCount > 0 {
+                    HStack {
+                        Spacer()
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.15)) {
+                                showAllChat.toggle()
+                            }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: showAllChat ? "chevron.up" : "clock.arrow.circlepath")
+                                    .font(.system(size: 10))
+                                Text(showAllChat ? "收起较早对话" : "查看更早对话（\(hiddenCount) 条）")
+                                    .font(.system(size: 11, weight: .medium))
+                            }
+                            .foregroundStyle(.white.opacity(0.5))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 4)
+                            .background(Color.white.opacity(0.05), in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        Spacer()
+                    }
+                }
+
+                ForEach(visibleChat) { msg in
+                    if msg.role == "user" {
+                        HStack {
+                            Spacer(minLength: 100)
+                            Text(msg.text)
+                                .font(.system(size: 13))
+                                .foregroundStyle(.white.opacity(0.92))
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 8)
+                                .background(bubbleColor, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Color.white.opacity(0.08), lineWidth: 0.7))
+                        }
+                    } else {
+                        HStack(alignment: .top, spacing: 10) {
+                            Image(nsImage: NSApp.applicationIconImage)
+                                .resizable()
+                                .frame(width: 20, height: 20)
+                                .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                                .padding(.top, 1)
+                            VStack(alignment: .leading, spacing: 4) {
+                                if let badge = msg.badge, !badge.isEmpty {
+                                    taskPill(badge, dotColor: .cyan)
+                                }
+                                markdownText(msg.text)
+                                    .font(.system(size: 13))
+                                    .foregroundStyle(.white.opacity(0.86))
+                                    .textSelection(.enabled)
+                            }
+                            Spacer()
+                        }
+                    }
+                }
+            }
+        }
+
+        // 5. Idle Summary when no active tasks & no pending decisions
+        if store.activeTasks.isEmpty && store.pendingQueue.isEmpty && store.pendingDecisions.isEmpty {
+            let todayKey = todayDayKey()
+            let todayItems = store.history.filter { dayKey(from: $0.finished_at) == todayKey }
+            let todayMerged = todayItems.filter { ($0.merged ?? false) || $0.outcome == "merged" }.count
+            VStack(spacing: 10) {
+                Image(nsImage: NSApp.applicationIconImage)
+                    .resizable()
+                    .frame(width: 36, height: 36)
+                    .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+                    .opacity(0.82)
+                Text("当前无进行中任务")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.85))
+                Text("监听中 \(store.openPRs.count) 个 Open PR · 今日已审 \(todayItems.count) 次（合并 \(todayMerged)）")
+                    .font(.system(size: 12))
+                    .foregroundStyle(.white.opacity(0.48))
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, store.chatMessages.isEmpty ? 64 : 24)
+        }
+    }
+
+    @ViewBuilder
+    private var timelineSegmentBody: some View {
+        let orderedEvents = Array(store.timelineEvents.reversed())
+        if orderedEvents.isEmpty {
+            emptySegmentPlaceholder(icon: "bolt.horizontal.circle", title: "暂无动态记录")
+        } else {
+            let dayCounts = orderedDayCounts(orderedEvents) { dayKey(from: $0.at) }
+            let activeDay = (selectedTimelineDay == "ALL" || dayCounts.contains(where: { $0.day == selectedTimelineDay })) ? selectedTimelineDay : "ALL"
+            let filtered = activeDay == "ALL" ? orderedEvents : orderedEvents.filter { dayKey(from: $0.at) == activeDay }
+            let totalPages = max(1, (filtered.count + timelinePageSize - 1) / timelinePageSize)
+            let safePage = min(max(0, timelinePage), totalPages - 1)
+            let start = safePage * timelinePageSize
+            let end = min(filtered.count, start + timelinePageSize)
+            let pageEvents = Array(filtered[start..<end])
+            let dayTotals = Dictionary(grouping: orderedEvents) { dayKey(from: $0.at) }
+            let groups = groupByDayOrdered(pageEvents) { dayKey(from: $0.at) }
+
+            VStack(alignment: .leading, spacing: 10) {
+                dayFilterStrip(
+                    dayCounts: dayCounts,
+                    totalCount: orderedEvents.count,
+                    selectedDay: activeDay
+                ) { picked in
+                    selectedTimelineDay = picked
+                    timelinePage = 0
+                }
+
+                HStack(spacing: 8) {
+                    Text(activeDay == "ALL" ? "全部动态 · 共 \(filtered.count) 条" : "\(dayDisplayTitle(for: activeDay)) · 共 \(filtered.count) 条")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(.white.opacity(0.55))
+                    Spacer()
+                    if totalPages > 1 {
+                        paginationBar(
+                            page: safePage,
+                            totalPages: totalPages,
+                            onPrev: { timelinePage = max(0, safePage - 1) },
+                            onNext: { timelinePage = min(totalPages - 1, safePage + 1) }
+                        )
+                    }
+                }
+                Divider().overlay(Color.white.opacity(0.07))
+
+                ForEach(groups, id: \.day) { grp in
+                    if activeDay == "ALL" {
+                        let dayTotal = dayTotals[grp.day]?.count ?? grp.items.count
+                        daySectionHeader(day: grp.day, statsText: "共 \(dayTotal) 条动态")
+                    }
+                    ForEach(grp.items) { ev in
+                        timelineEventRow(ev)
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var historySegmentBody: some View {
+        if store.history.isEmpty {
+            emptySegmentPlaceholder(icon: "doc.text.magnifyingglass", title: "暂无评审记录")
+        } else {
+            let dayCounts = orderedDayCounts(store.history) { dayKey(from: $0.finished_at) }
+            let activeDay = (selectedHistoryDay == "ALL" || dayCounts.contains(where: { $0.day == selectedHistoryDay })) ? selectedHistoryDay : "ALL"
+            let filtered = activeDay == "ALL" ? store.history : store.history.filter { dayKey(from: $0.finished_at) == activeDay }
+            let totalPages = max(1, (filtered.count + historyPageSize - 1) / historyPageSize)
+            let safePage = min(max(0, historyPage), totalPages - 1)
+            let start = safePage * historyPageSize
+            let end = min(filtered.count, start + historyPageSize)
+            let pageHistory = Array(filtered[start..<end])
+            let dayTotals = Dictionary(grouping: store.history) { dayKey(from: $0.finished_at) }
+            let groups = groupByDayOrdered(pageHistory) { dayKey(from: $0.finished_at) }
+            let mergedCnt = filtered.filter { ($0.merged ?? false) || $0.outcome == "merged" }.count
+            let passCnt = filtered.filter { !($0.merged ?? false) && $0.verdict == "PASS" }.count
+            let changeCnt = filtered.filter { $0.verdict == "CHANGES_REQUESTED" || $0.verdict == "NEEDS_DECISION" }.count
+
+            VStack(alignment: .leading, spacing: 10) {
+                dayFilterStrip(
+                    dayCounts: dayCounts,
+                    totalCount: store.history.count,
+                    selectedDay: activeDay
+                ) { picked in
+                    selectedHistoryDay = picked
+                    historyPage = 0
+                }
+
+                HStack(spacing: 8) {
+                    Text(buildHistoryDayStats(total: filtered.count, merged: mergedCnt, passed: passCnt, changes: changeCnt))
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(.white.opacity(0.6))
+                    Spacer()
+                    if totalPages > 1 {
+                        paginationBar(
+                            page: safePage,
+                            totalPages: totalPages,
+                            onPrev: { historyPage = max(0, safePage - 1) },
+                            onNext: { historyPage = min(totalPages - 1, safePage + 1) }
+                        )
+                    }
+                }
+                Divider().overlay(Color.white.opacity(0.07))
+
+                ForEach(groups, id: \.day) { grp in
+                    if activeDay == "ALL" {
+                        let fullDayItems = dayTotals[grp.day] ?? grp.items
+                        let dMerged = fullDayItems.filter { ($0.merged ?? false) || $0.outcome == "merged" }.count
+                        let dPass = fullDayItems.filter { !($0.merged ?? false) && $0.verdict == "PASS" }.count
+                        let dChange = fullDayItems.filter { $0.verdict == "CHANGES_REQUESTED" || $0.verdict == "NEEDS_DECISION" }.count
+                        daySectionHeader(day: grp.day, statsText: buildHistoryDayStats(total: fullDayItems.count, merged: dMerged, passed: dPass, changes: dChange))
+                    }
+                    ForEach(grp.items) { item in
+                        historyStreamRow(item)
+                    }
+                }
+            }
+        }
+    }
+
+    private func emptySegmentPlaceholder(icon: String, title: String) -> some View {
+        VStack(spacing: 8) {
+            Image(systemName: icon)
+                .font(.system(size: 24))
+                .foregroundStyle(.white.opacity(0.28))
+            Text(title)
+                .font(.system(size: 13))
+                .foregroundStyle(.white.opacity(0.45))
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 64)
+    }
+
+    private func todayDayKey() -> String {
+        let df = DateFormatter()
+        df.dateFormat = "yyyy-MM-dd"
+        df.locale = Locale(identifier: "en_US_POSIX")
+        return df.string(from: Date())
+    }
+
+    private func orderedDayCounts<T>(_ items: [T], keyFor: (T) -> String) -> [(day: String, count: Int)] {
+        var order: [String] = []
+        var counts: [String: Int] = [:]
+        for it in items {
+            let k = keyFor(it)
+            if counts[k] == nil { order.append(k) }
+            counts[k, default: 0] += 1
+        }
+        return order.map { ($0, counts[$0] ?? 0) }
+    }
+
+    private func dayFilterStrip(dayCounts: [(day: String, count: Int)], totalCount: Int, selectedDay: String, onSelect: @escaping (String) -> Void) -> some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                dayChip(label: "全部", count: totalCount, active: selectedDay == "ALL") {
+                    onSelect("ALL")
+                }
+                ForEach(dayCounts, id: \.day) { item in
+                    dayChip(label: dayDisplayTitle(for: item.day), count: item.count, active: selectedDay == item.day) {
+                        onSelect(item.day)
+                    }
+                }
+            }
+        }
+    }
+
+    private func dayChip(label: String, count: Int, active: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 4) {
+                Text(label)
+                    .font(.system(size: 11, weight: active ? .semibold : .medium))
+                Text("\(count)")
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundStyle(.white.opacity(active ? 0.85 : 0.45))
+            }
+            .foregroundStyle(.white.opacity(active ? 0.95 : 0.6))
+            .padding(.horizontal, 9)
+            .padding(.vertical, 4)
+            .background(active ? Color.cyan.opacity(0.22) : Color.white.opacity(0.055), in: Capsule())
+            .overlay(Capsule().strokeBorder(active ? Color.cyan.opacity(0.45) : Color.white.opacity(0.07), lineWidth: 0.7))
+        }
+        .buttonStyle(.plain)
     }
 
     // MARK: - Stream Row Components
@@ -3432,6 +3605,7 @@ struct MainStreamWindowView: View {
 
     private func quickChip(_ text: String) -> some View {
         Button(text) {
+            selectedSegment = .running
             store.sendChat(text)
         }
         .buttonStyle(.plain)
@@ -3447,6 +3621,7 @@ struct MainStreamWindowView: View {
         let trimmed = inputText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         inputText = ""
+        selectedSegment = .running
         store.sendChat(trimmed)
     }
 

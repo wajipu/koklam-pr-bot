@@ -2794,65 +2794,50 @@ struct MainStreamWindowView: View {
             }
         }
 
-        // 4. Recent Chat Command Bubbles (latest 4 by default, expandable)
+        // 4. Recent Chat Command Bubbles (auto-hide old bubbles after 90s; expandable on demand)
         if !store.chatMessages.isEmpty {
             let allChat = Array(store.chatMessages.suffix(30))
-            let hiddenCount = max(0, allChat.count - 4)
-            let visibleChat = showAllChat ? allChat : Array(allChat.suffix(4))
-            VStack(alignment: .leading, spacing: 10) {
-                if hiddenCount > 0 {
-                    HStack {
-                        Spacer()
-                        Button {
-                            withAnimation(.easeInOut(duration: 0.15)) {
-                                showAllChat.toggle()
-                            }
-                        } label: {
-                            HStack(spacing: 4) {
-                                Image(systemName: showAllChat ? "chevron.up" : "clock.arrow.circlepath")
-                                    .font(.system(size: 10))
-                                Text(showAllChat ? "收起较早对话" : "查看更早对话（\(hiddenCount) 条）")
-                                    .font(.system(size: 11, weight: .medium))
-                            }
-                            .foregroundStyle(.white.opacity(0.5))
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 4)
-                            .background(Color.white.opacity(0.05), in: Capsule())
-                        }
-                        .buttonStyle(.plain)
-                        Spacer()
-                    }
+            let recentCutoff = Date().addingTimeInterval(-90)
+            let isoFmt = ISO8601DateFormatter()
+            let freshChat = allChat.filter { msg in
+                if let dt = isoFmt.date(from: msg.at) {
+                    return dt >= recentCutoff
                 }
-
-                ForEach(visibleChat) { msg in
-                    if msg.role == "user" {
-                        HStack {
-                            Spacer(minLength: 100)
-                            Text(msg.text)
-                                .font(.system(size: 13))
-                                .foregroundStyle(.white.opacity(0.92))
-                                .padding(.horizontal, 14)
-                                .padding(.vertical, 8)
-                                .background(bubbleColor, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                                .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Color.white.opacity(0.08), lineWidth: 0.7))
-                        }
-                    } else {
-                        HStack(alignment: .top, spacing: 10) {
-                            Image(nsImage: NSApp.applicationIconImage)
-                                .resizable()
-                                .frame(width: 20, height: 20)
-                                .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
-                                .padding(.top, 1)
-                            VStack(alignment: .leading, spacing: 4) {
-                                if let badge = msg.badge, !badge.isEmpty {
-                                    taskPill(badge, dotColor: .cyan)
-                                }
-                                markdownText(msg.text)
+                return false
+            }
+            let visibleChat = showAllChat ? allChat : Array(freshChat.suffix(2))
+            if !visibleChat.isEmpty {
+                VStack(alignment: .leading, spacing: 10) {
+                    ForEach(visibleChat) { msg in
+                        if msg.role == "user" {
+                            HStack {
+                                Spacer(minLength: 100)
+                                Text(msg.text)
                                     .font(.system(size: 13))
-                                    .foregroundStyle(.white.opacity(0.86))
-                                    .textSelection(.enabled)
+                                    .foregroundStyle(.white.opacity(0.92))
+                                    .padding(.horizontal, 14)
+                                    .padding(.vertical, 8)
+                                    .background(bubbleColor, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                    .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Color.white.opacity(0.08), lineWidth: 0.7))
                             }
-                            Spacer()
+                        } else {
+                            HStack(alignment: .top, spacing: 10) {
+                                Image(nsImage: NSApp.applicationIconImage)
+                                    .resizable()
+                                    .frame(width: 20, height: 20)
+                                    .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                                    .padding(.top, 1)
+                                VStack(alignment: .leading, spacing: 4) {
+                                    if let badge = msg.badge, !badge.isEmpty {
+                                        taskPill(badge, dotColor: .cyan)
+                                    }
+                                    markdownText(msg.text)
+                                        .font(.system(size: 13))
+                                        .foregroundStyle(.white.opacity(0.86))
+                                        .textSelection(.enabled)
+                                }
+                                Spacer()
+                            }
                         }
                     }
                 }
@@ -2876,9 +2861,29 @@ struct MainStreamWindowView: View {
                 Text("监听中 \(store.openPRs.count) 个 Open PR · 今日已审 \(todayItems.count) 次（合并 \(todayMerged)）")
                     .font(.system(size: 12))
                     .foregroundStyle(.white.opacity(0.48))
+                if !store.chatMessages.isEmpty {
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.15)) {
+                            showAllChat.toggle()
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: showAllChat ? "chevron.up" : "clock.arrow.circlepath")
+                                .font(.system(size: 10))
+                            Text(showAllChat ? "收起历史指令" : "历史指令记录（\(min(store.chatMessages.count, 30))）")
+                                .font(.system(size: 11, weight: .medium))
+                        }
+                        .foregroundStyle(.white.opacity(0.45))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4)
+                        .background(Color.white.opacity(0.05), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .padding(.top, 4)
+                }
             }
             .frame(maxWidth: .infinity)
-            .padding(.vertical, store.chatMessages.isEmpty ? 64 : 24)
+            .padding(.vertical, 52)
         }
     }
 

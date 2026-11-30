@@ -2756,7 +2756,7 @@ struct MainStreamWindowView: View {
                     }
                 }
 
-                // 4.5 Chronological Orca Activity Timeline (newest first, paginated)
+                // 4.5 Chronological Orca Activity Timeline (newest first, paginated + grouped by day)
                 if !store.timelineEvents.isEmpty {
                     let orderedEvents = Array(store.timelineEvents.reversed())
                     let totalTimelinePages = max(1, (orderedEvents.count + timelinePageSize - 1) / timelinePageSize)
@@ -2764,15 +2764,17 @@ struct MainStreamWindowView: View {
                     let tStart = safeTimelinePage * timelinePageSize
                     let tEnd = min(orderedEvents.count, tStart + timelinePageSize)
                     let pageEvents = Array(orderedEvents[tStart..<tEnd])
+                    let eventDayTotals = Dictionary(grouping: orderedEvents) { dayKey(from: $0.at) }
+                    let eventDayGroups = groupByDayOrdered(pageEvents) { dayKey(from: $0.at) }
 
-                    VStack(alignment: .leading, spacing: 7) {
+                    VStack(alignment: .leading, spacing: 8) {
                         HStack(spacing: 8) {
                             Image(systemName: "bolt.horizontal.circle")
                                 .font(.system(size: 12))
                                 .foregroundStyle(.white.opacity(0.5))
-                            Text("动态时间线（\(orderedEvents.count)）")
+                            Text("动态时间线 · 共 \(orderedEvents.count) 条")
                                 .font(.system(size: 12, weight: .medium))
-                                .foregroundStyle(.white.opacity(0.5))
+                                .foregroundStyle(.white.opacity(0.55))
                             Spacer()
                             if totalTimelinePages > 1 {
                                 paginationBar(
@@ -2785,19 +2787,26 @@ struct MainStreamWindowView: View {
                         }
                         Divider().overlay(Color.white.opacity(0.07))
 
-                        ForEach(pageEvents) { ev in
-                            timelineEventRow(ev)
+                        ForEach(eventDayGroups, id: \.day) { grp in
+                            let dayTotal = eventDayTotals[grp.day]?.count ?? grp.items.count
+                            daySectionHeader(day: grp.day, statsText: "共 \(dayTotal) 条动态")
+                            ForEach(grp.items) { ev in
+                                timelineEventRow(ev)
+                            }
                         }
                     }
                 }
 
-                // 5. Completed History Stream (compact expandable Orca rows, paginated)
+                // 5. Completed History Stream (paginated + grouped by day with daily totals)
                 if !store.history.isEmpty {
                     let totalHistoryPages = max(1, (store.history.count + historyPageSize - 1) / historyPageSize)
                     let safeHistoryPage = min(max(0, historyPage), totalHistoryPages - 1)
                     let hStart = safeHistoryPage * historyPageSize
                     let hEnd = min(store.history.count, hStart + historyPageSize)
                     let pageHistory = Array(store.history[hStart..<hEnd])
+                    let historyDayTotals = Dictionary(grouping: store.history) { dayKey(from: $0.finished_at) }
+                    let historyDayGroups = groupByDayOrdered(pageHistory) { dayKey(from: $0.finished_at) }
+                    let allMerged = store.history.filter { ($0.merged ?? false) || $0.outcome == "merged" }.count
 
                     VStack(alignment: .leading, spacing: 8) {
                         HStack(spacing: 8) {
@@ -2805,9 +2814,9 @@ struct MainStreamWindowView: View {
                                 .resizable()
                                 .frame(width: 18, height: 18)
                                 .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
-                            Text("评审与执行记录（\(store.history.count)）")
+                            Text("评审记录 · 共 \(store.history.count) 次（已合并 \(allMerged)）")
                                 .font(.system(size: 12, weight: .medium))
-                                .foregroundStyle(.white.opacity(0.5))
+                                .foregroundStyle(.white.opacity(0.55))
                             Spacer()
                             if totalHistoryPages > 1 {
                                 paginationBar(
@@ -2820,8 +2829,16 @@ struct MainStreamWindowView: View {
                         }
                         Divider().overlay(Color.white.opacity(0.07))
 
-                        ForEach(pageHistory) { item in
-                            historyStreamRow(item)
+                        ForEach(historyDayGroups, id: \.day) { grp in
+                            let fullDayItems = historyDayTotals[grp.day] ?? grp.items
+                            let mergedCnt = fullDayItems.filter { ($0.merged ?? false) || $0.outcome == "merged" }.count
+                            let passCnt = fullDayItems.filter { !($0.merged ?? false) && $0.verdict == "PASS" }.count
+                            let changeCnt = fullDayItems.filter { $0.verdict == "CHANGES_REQUESTED" || $0.verdict == "NEEDS_DECISION" }.count
+                            let dayStats = buildHistoryDayStats(total: fullDayItems.count, merged: mergedCnt, passed: passCnt, changes: changeCnt)
+                            daySectionHeader(day: grp.day, statsText: dayStats)
+                            ForEach(grp.items) { item in
+                                historyStreamRow(item)
+                            }
                         }
                     }
                 }
@@ -2862,6 +2879,74 @@ struct MainStreamWindowView: View {
     }
 
     // MARK: - Stream Row Components
+
+    private struct DayGroup<T> {
+        let day: String
+        let items: [T]
+    }
+
+    private func dayKey(from iso: String) -> String {
+        let trimmed = iso.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.count >= 10 {
+            let prefix = String(trimmed.prefix(10))
+            if prefix.contains("-") { return prefix }
+        }
+        return "未知日期"
+    }
+
+    private func groupByDayOrdered<T>(_ items: [T], keyFor: (T) -> String) -> [DayGroup<T>] {
+        var order: [String] = []
+        var map: [String: [T]] = [:]
+        for it in items {
+            let k = keyFor(it)
+            if map[k] == nil {
+                order.append(k)
+                map[k] = []
+            }
+            map[k]?.append(it)
+        }
+        return order.map { DayGroup(day: $0, items: map[$0] ?? []) }
+    }
+
+    private func dayDisplayTitle(for day: String) -> String {
+        let df = DateFormatter()
+        df.dateFormat = "yyyy-MM-dd"
+        df.locale = Locale(identifier: "en_US_POSIX")
+        let now = Date()
+        let todayStr = df.string(from: now)
+        let yesterdayStr = df.string(from: Calendar.current.date(byAdding: .day, value: -1, to: now) ?? now)
+        let md = day.count >= 10 ? String(day.suffix(5)) : day
+        if day == todayStr { return "今天 · \(md)" }
+        if day == yesterdayStr { return "昨天 · \(md)" }
+        return day
+    }
+
+    private func buildHistoryDayStats(total: Int, merged: Int, passed: Int, changes: Int) -> String {
+        var parts = ["共 \(total) 次"]
+        if merged > 0 { parts.append("合并 \(merged)") }
+        if passed > 0 { parts.append("通过 \(passed)") }
+        if changes > 0 { parts.append("待改 \(changes)") }
+        return parts.joined(separator: " · ")
+    }
+
+    private func daySectionHeader(day: String, statsText: String) -> some View {
+        HStack(spacing: 8) {
+            Text(dayDisplayTitle(for: day))
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(.white.opacity(0.75))
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(Color.white.opacity(0.07), in: Capsule())
+            Text(statsText)
+                .font(.system(size: 11))
+                .foregroundStyle(.white.opacity(0.45))
+            Rectangle()
+                .fill(Color.white.opacity(0.06))
+                .frame(height: 1)
+        }
+        .padding(.top, 4)
+        .padding(.bottom, 1)
+    }
 
     private func markdownText(_ raw: String) -> Text {
         if let attr = try? AttributedString(

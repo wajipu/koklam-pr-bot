@@ -563,8 +563,10 @@ type Bot struct {
 	openPRs       []OpenPR
 	lastScanAt    *string
 	nextScanTime  time.Time
-	enqueuedKeys  map[string]bool
-	appTokens     map[string]cachedInstallToken
+	enqueuedKeys    map[string]bool
+	appTokens       map[string]cachedInstallToken
+	localCheckMu    sync.Mutex
+	codeupSyncTimer *time.Timer
 
 	wakeScan chan struct{}
 	jobCh    chan reviewJob
@@ -1532,6 +1534,14 @@ func (b *Bot) scanOnce() int {
 				} else if !pr.IsDraft && !noMergeRe.MatchString(pr.Body+"\n"+pr.Title) {
 					ciSt, ciDetail := checkPRChecksOnce(gh, repo, pr.Number)
 					if ciSt == "pass" {
+						if okGate, gateMsg := b.runPreMergeGates(cfg, gh, repo, pr); !okGate {
+							b.mu.Lock()
+							delete(b.state.PendingMerges, prKey)
+							writeJSONAtomic(b.statePath, b.state)
+							b.mu.Unlock()
+							b.log(fmt.Sprintf("🛑 %s#%d 本机门禁未通过，已取消补合并：%s", short, pr.Number, gateMsg))
+							continue
+						}
 						flag := "--squash"
 						label := "squash"
 						if noSquashRe.MatchString(pr.Body + "\n" + pr.Title) {
@@ -1548,6 +1558,7 @@ func (b *Bot) scanOnce() int {
 						if errM == nil {
 							b.log(fmt.Sprintf("🎉 CI 已变绿，自动补合并 %s#%d（%s）", short, pr.Number, label))
 							go b.cleanupMergedWorktrees(cfg, repo, pr.HeadRefName)
+							b.scheduleCodeupSync(cfg, repo, pr.BaseRefName)
 							b.appendEvent(TimelineEvent{
 								Kind:    "done",
 								Actor:   "自动补合并",
@@ -2311,6 +2322,14 @@ func (b *Bot) watchAndMergePR(repo string, pr GHPR, sha8 string) {
 		st, detail := checkPRChecksOnce(gh, repo, pr.Number)
 		switch st {
 		case "pass":
+			if okGate, gateMsg := b.runPreMergeGates(cfg, gh, repo, pr); !okGate {
+				b.mu.Lock()
+				delete(b.state.PendingMerges, prKey)
+				writeJSONAtomic(b.statePath, b.state)
+				b.mu.Unlock()
+				b.log(fmt.Sprintf("🛑 %s#%d 本机门禁未通过，已取消后台自动合并：%s", short, pr.Number, gateMsg))
+				return
+			}
 			flag := "--squash"
 			label := "squash"
 			if noSquashRe.MatchString(pr.Body + "\n" + pr.Title) {
@@ -2327,6 +2346,7 @@ func (b *Bot) watchAndMergePR(repo string, pr GHPR, sha8 string) {
 			if errM == nil {
 				b.log(fmt.Sprintf("🎉 CI 已变绿，后台自动合并 %s#%d（%s）", short, pr.Number, label))
 				go b.cleanupMergedWorktrees(cfg, repo, pr.HeadRefName)
+				b.scheduleCodeupSync(cfg, repo, pr.BaseRefName)
 				b.appendEvent(TimelineEvent{
 					Kind:    "done",
 					Actor:   "自动合并",
@@ -2654,50 +2674,61 @@ func (b *Bot) executeReview(workerID int, job reviewJob) {
 
 		prAll := pr.Body + "\n" + pr.Title
 		if verdict == "PASS" && boolDefault(cfg.AutoMerge, true) && !pr.IsDraft && !noMergeRe.MatchString(prAll) {
-			startStep("CI 门禁", "核验 GitHub Actions CI 状态...")
-			ciSt, ciDetail := checkPRChecksOnce(gh, repo, pr.Number)
-			if ciSt == "pending" {
-				// Non-blocking: hand off CI wait + merge to a dedicated goroutine and free this Worker immediately!
-				mergeNote = "评审已通过，已转入后台并行等待 CI 变绿后自动合并（" + ciDetail + "）"
-				finishStep("done", mergeNote)
-				if sha8 != "" {
-					b.mu.Lock()
-					if b.state.PendingMerges == nil {
-						b.state.PendingMerges = map[string]string{}
-					}
-					b.state.PendingMerges[prKey] = sha8
-					writeJSONAtomic(b.statePath, b.state)
-					b.mu.Unlock()
-					go b.watchAndMergePR(repo, pr, sha8)
-				}
-				b.log(fmt.Sprintf("[Worker #%d] ⏳ %s#%d %s", workerID, short, pr.Number, mergeNote))
-			} else if ciSt != "pass" {
-				mergeNote = ciDetail
-				finishStep("failed", ciDetail)
-				b.log(fmt.Sprintf("[Worker #%d] 🛑 %s#%d %s", workerID, short, pr.Number, ciDetail))
+			startStep("本机门禁与编译", "执行本机迁移硬门禁与隔离编译检查...")
+			if okGate, gateMsg := b.runPreMergeGates(cfg, gh, repo, pr); !okGate {
+				mergeNote = gateMsg
+				finishStep("failed", gateMsg)
+				b.log(fmt.Sprintf("[Worker #%d] 🛑 %s#%d %s", workerID, short, pr.Number, gateMsg))
 			} else {
-				finishStep("done", ciDetail)
-				useMerge := noSquashRe.MatchString(prAll)
-				flag := "--squash"
-				label := "squash"
-				if useMerge {
-					flag = "--merge"
-					label = "merge"
-				}
-				startStep("自动合并", fmt.Sprintf("审查与 CI 均通过，自动合并（%s）...", label))
-				ctxM, cancelM := context.WithTimeout(context.Background(), 60*time.Second)
-				_, stderr, err = runCmd(ctxM, "", "", gh, "pr", "merge", strconv.Itoa(pr.Number), "--repo", repo, flag, "--delete-branch")
-				cancelM()
-				if err == nil {
-					merged = true
-					mergeNote = fmt.Sprintf("已自动合并（%s）", label)
+				finishStep("done", gateMsg)
+				startStep("CI 门禁", "核验外部 CI 状态...")
+				ciSt, ciDetail := checkPRChecksOnce(gh, repo, pr.Number)
+				if ciSt == "pending" {
+					// Non-blocking: hand off CI wait + merge to a dedicated goroutine and free this Worker immediately!
+					mergeNote = "评审与本机检查已通过，后台等待外部 CI 变绿后自动合并（" + ciDetail + "）"
 					finishStep("done", mergeNote)
-					b.log(fmt.Sprintf("[Worker #%d] 🎉 %s#%d %s", workerID, short, pr.Number, mergeNote))
-					go b.cleanupMergedWorktrees(cfg, repo, pr.HeadRefName)
+					if sha8 != "" {
+						b.mu.Lock()
+						if b.state.PendingMerges == nil {
+							b.state.PendingMerges = map[string]string{}
+						}
+						b.state.PendingMerges[prKey] = sha8
+						writeJSONAtomic(b.statePath, b.state)
+						b.mu.Unlock()
+						go b.watchAndMergePR(repo, pr, sha8)
+					}
+					b.log(fmt.Sprintf("[Worker #%d] ⏳ %s#%d %s", workerID, short, pr.Number, mergeNote))
+				} else if ciSt != "pass" {
+					mergeNote = ciDetail
+					finishStep("failed", ciDetail)
+					b.log(fmt.Sprintf("[Worker #%d] 🛑 %s#%d %s", workerID, short, pr.Number, ciDetail))
+					notifyMac("🛑 外部 CI 失败", fmt.Sprintf("%s#%d", short, pr.Number), ciDetail, "Basso")
 				} else {
-					mergeNote = "自动合并失败: " + truncate(strings.TrimSpace(stderr), 140)
-					finishStep("failed", mergeNote)
-					b.log(fmt.Sprintf("[Worker #%d] ⚠️ %s#%d %s", workerID, short, pr.Number, mergeNote))
+					finishStep("done", ciDetail)
+					useMerge := noSquashRe.MatchString(prAll)
+					flag := "--squash"
+					label := "squash"
+					if useMerge {
+						flag = "--merge"
+						label = "merge"
+					}
+					startStep("自动合并", fmt.Sprintf("本机门禁与审查均通过，自动合并（%s）...", label))
+					ctxM, cancelM := context.WithTimeout(context.Background(), 60*time.Second)
+					_, stderr, err = runCmd(ctxM, "", "", gh, "pr", "merge", strconv.Itoa(pr.Number), "--repo", repo, flag, "--delete-branch")
+					cancelM()
+					if err == nil {
+						merged = true
+						mergeNote = fmt.Sprintf("已自动合并（%s）", label)
+						finishStep("done", mergeNote)
+						b.log(fmt.Sprintf("[Worker #%d] 🎉 %s#%d %s", workerID, short, pr.Number, mergeNote))
+						go b.cleanupMergedWorktrees(cfg, repo, pr.HeadRefName)
+						b.scheduleCodeupSync(cfg, repo, pr.BaseRefName)
+					} else {
+						mergeNote = "自动合并失败: " + truncate(strings.TrimSpace(stderr), 140)
+						finishStep("failed", mergeNote)
+						b.log(fmt.Sprintf("[Worker #%d] ⚠️ %s#%d %s", workerID, short, pr.Number, mergeNote))
+						notifyMac("⚠️ 自动合并失败", fmt.Sprintf("%s#%d", short, pr.Number), mergeNote, "Basso")
+					}
 				}
 			}
 		} else if verdict == "NEEDS_DECISION" {
@@ -3388,6 +3419,14 @@ func main() {
 		}
 		writeJSON(w, code, map[string]any{"ok": ok, "message": msg})
 	})
+	mux.HandleFunc("/api/sync-codeup", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeJSON(w, 405, map[string]any{"ok": false})
+			return
+		}
+		go bot.syncCodeupNow(bot.reloadConfig())
+		writeJSON(w, 200, map[string]any{"ok": true, "message": "已触发立即同步 koklam-plus develop 到 Codeup"})
+	})
 	mux.HandleFunc("/api/merge", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			writeJSON(w, 405, map[string]any{"ok": false})
@@ -3406,10 +3445,11 @@ func main() {
 		cfg := bot.reloadConfig()
 		gh := findBin(cfg.GhBin, "gh", []string{"/opt/homebrew/bin/gh", "/usr/local/bin/gh"})
 		ctxV, cancelV := context.WithTimeout(context.Background(), 30*time.Second)
-		stdout, _, _ := runCmd(ctxV, "", "", gh, "pr", "view", strconv.Itoa(req.Number), "--repo", repo, "--json", "title,body,headRefName")
+		stdout, _, _ := runCmd(ctxV, "", "", gh, "pr", "view", strconv.Itoa(req.Number), "--repo", repo, "--json", "title,body,headRefName,baseRefName")
 		cancelV()
 		var prMeta struct {
 			HeadRefName string `json:"headRefName"`
+			BaseRefName string `json:"baseRefName"`
 		}
 		_ = json.Unmarshal([]byte(stdout), &prMeta)
 		flag := "--squash"
@@ -3428,6 +3468,7 @@ func main() {
 			return
 		}
 		go bot.cleanupMergedWorktrees(cfg, repo, prMeta.HeadRefName)
+		bot.scheduleCodeupSync(cfg, repo, prMeta.BaseRefName)
 		bot.mu.Lock()
 		kept := bot.openPRs[:0]
 		for _, p := range bot.openPRs {

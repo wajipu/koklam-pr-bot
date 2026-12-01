@@ -517,7 +517,36 @@ final class BotStore: ObservableObject {
         let chats = d.chat_messages ?? []
         if chatMessages != chats { chatMessages = chats }
         let evs = d.timeline_events ?? []
-        if timelineEvents != evs { timelineEvents = evs }
+        if timelineEvents != evs {
+            if initializedHistory {
+                let oldIDs = Set(timelineEvents.map(\.id))
+                for ev in evs where !oldIDs.contains(ev.id) {
+                    let actor = ev.actor ?? ""
+                    let isBeta = actor == "Beta 部署" || actor == "Beta 同步"
+                    let isAutoMerge = actor == "自动合并" || actor == "自动补合并"
+                    if isBeta && ev.kind == "done" {
+                        NotificationDelegate.shared.send(
+                            title: actor == "Beta 部署" ? "🚀 Beta 部署完成" : "🚀 Beta 同步完成",
+                            subtitle: ev.pill ?? "koklam-plus",
+                            body: ev.summary
+                        )
+                    } else if isBeta && (ev.kind == "error" || ev.kind == "failed") {
+                        NotificationDelegate.shared.send(
+                            title: "❌ Beta 部署失败",
+                            subtitle: ev.pill ?? "koklam-plus",
+                            body: ev.summary
+                        )
+                    } else if isAutoMerge && ev.kind == "done" {
+                        NotificationDelegate.shared.send(
+                            title: "🎉 PR 已自动合并",
+                            subtitle: ev.pill ?? "",
+                            body: ev.summary
+                        )
+                    }
+                }
+            }
+            timelineEvents = evs
+        }
         let cSec = d.codeup_sync_pending_sec ?? 0
         if codeupSyncPendingSec != cSec { codeupSyncPendingSec = cSec }
     }

@@ -13,7 +13,7 @@ final class NotificationDelegate: NSObject, UNUserNotificationCenterDelegate, @u
         center.requestAuthorization(options: [.alert, .sound, .badge]) { _, _ in }
     }
 
-    func send(title: String, subtitle: String, body: String) {
+    func send(title: String, subtitle: String, body: String, sound: String = "Glass") {
         let center = UNUserNotificationCenter.current()
         center.getNotificationSettings { [weak self] settings in
             let ok = settings.authorizationStatus == .authorized || settings.authorizationStatus == .provisional
@@ -22,23 +22,23 @@ final class NotificationDelegate: NSObject, UNUserNotificationCenterDelegate, @u
                 content.title = title
                 content.subtitle = subtitle
                 content.body = body
-                content.sound = .default
+                content.sound = UNNotificationSound(named: UNNotificationSoundName("\(sound).aiff"))
                 let req = UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil)
                 center.add(req) { err in
                     if err != nil {
-                        self?.sendViaOsascript(title: title, subtitle: subtitle, body: body)
+                        self?.sendViaOsascript(title: title, subtitle: subtitle, body: body, sound: sound)
                     }
                 }
             } else {
                 if settings.authorizationStatus == .notDetermined {
                     center.requestAuthorization(options: [.alert, .sound, .badge]) { _, _ in }
                 }
-                self?.sendViaOsascript(title: title, subtitle: subtitle, body: body)
+                self?.sendViaOsascript(title: title, subtitle: subtitle, body: body, sound: sound)
             }
         }
     }
 
-    private func sendViaOsascript(title: String, subtitle: String, body: String) {
+    private func sendViaOsascript(title: String, subtitle: String, body: String, sound: String = "Glass") {
         func esc(_ s: String) -> String {
             s.replacingOccurrences(of: "\\", with: "\\\\")
              .replacingOccurrences(of: "\"", with: "\\\"")
@@ -48,7 +48,7 @@ final class NotificationDelegate: NSObject, UNUserNotificationCenterDelegate, @u
         if !subtitle.isEmpty {
             script += " subtitle \"\(esc(subtitle))\""
         }
-        script += " sound name \"Glass\""
+        script += " sound name \"\(esc(sound))\""
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
         p.arguments = ["-e", script]
@@ -507,7 +507,8 @@ final class BotStore: ObservableObject {
                 NotificationDelegate.shared.send(
                     title: "🙋 需要你拍板 · \(first.displayRepo)#\(first.number)",
                     subtitle: first.title,
-                    body: first.question
+                    body: first.question,
+                    sound: "Ping"
                 )
             }
             pendingDecisions = decs
@@ -528,19 +529,22 @@ final class BotStore: ObservableObject {
                         NotificationDelegate.shared.send(
                             title: actor == "Beta 部署" ? "🚀 Beta 部署完成" : "🚀 Beta 同步完成",
                             subtitle: ev.pill ?? "koklam-plus",
-                            body: ev.summary
+                            body: ev.summary,
+                            sound: "Hero"
                         )
                     } else if isBeta && (ev.kind == "error" || ev.kind == "failed") {
                         NotificationDelegate.shared.send(
                             title: "❌ Beta 部署失败",
                             subtitle: ev.pill ?? "koklam-plus",
-                            body: ev.summary
+                            body: ev.summary,
+                            sound: "Basso"
                         )
                     } else if isAutoMerge && ev.kind == "done" {
                         NotificationDelegate.shared.send(
                             title: "🎉 PR 已自动合并",
                             subtitle: ev.pill ?? "",
-                            body: ev.summary
+                            body: ev.summary,
+                            sound: "Glass"
                         )
                     }
                 }
@@ -571,18 +575,18 @@ final class BotStore: ObservableObject {
     private func notifyForHistory(_ item: HistoryItem) {
         let sub = "\(item.displayRepo)#\(item.number) (\(item.sha8)) · \(item.duration_sec)s"
         if !item.ok {
-            NotificationDelegate.shared.send(title: "❌ Codex Review 失败", subtitle: sub, body: item.summary)
+            NotificationDelegate.shared.send(title: "❌ Codex Review 失败", subtitle: sub, body: item.summary, sound: "Basso")
         } else if item.merged == true {
             let preview = (item.test_checklist?.prefix(2).joined(separator: "；")) ?? "无额外真机测试项"
-            NotificationDelegate.shared.send(title: "🎉 PR 已通过并自动合并 · 请测试", subtitle: sub, body: "待测：\(preview)")
+            NotificationDelegate.shared.send(title: "🎉 PR 已通过并自动合并 · 请测试", subtitle: sub, body: "待测：\(preview)", sound: "Glass")
         } else if item.fix_dispatched == true {
-            NotificationDelegate.shared.send(title: "🔧 已自动派回 Agent 修复", subtitle: sub, body: item.fix_note ?? item.summary)
+            NotificationDelegate.shared.send(title: "🔧 已自动派回 Agent 修复", subtitle: sub, body: item.fix_note ?? item.summary, sound: "Pop")
         } else if item.verdict == "PASS" {
-            NotificationDelegate.shared.send(title: "✅ KoKLam PR 评审通过", subtitle: sub, body: item.summary)
+            NotificationDelegate.shared.send(title: "✅ KoKLam PR 评审通过", subtitle: sub, body: item.summary, sound: "Glass")
         } else if item.trigger_info.contains("MCP") || (item.fix_note ?? "").contains("MCP") {
-            NotificationDelegate.shared.send(title: "⚠️ PR 建议修改（已返回原会话修复）", subtitle: sub, body: item.summary)
+            NotificationDelegate.shared.send(title: "⚠️ PR 建议修改（已返回原会话修复）", subtitle: sub, body: item.summary, sound: "Purr")
         } else {
-            NotificationDelegate.shared.send(title: "⚠️ PR 建议修改后再合并", subtitle: sub, body: item.summary)
+            NotificationDelegate.shared.send(title: "⚠️ PR 建议修改后再合并", subtitle: sub, body: item.summary, sound: "Purr")
         }
     }
 

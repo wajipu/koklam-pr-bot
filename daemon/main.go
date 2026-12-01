@@ -528,9 +528,10 @@ type Snapshot struct {
 	TotalUsage        TokenUsage         `json:"total_usage"`
 	PendingDecisions  []DecisionItem     `json:"pending_decisions"`
 	ResolvedDecisions []ResolvedDecision `json:"resolved_decisions"`
-	ChatMessages      []ChatMessage      `json:"chat_messages"`
-	TimelineEvents    []TimelineEvent    `json:"timeline_events"`
-	CodeupSyncInSec   int                `json:"codeup_sync_pending_sec"`
+	ChatMessages      []ChatMessage       `json:"chat_messages"`
+	TimelineEvents    []TimelineEvent     `json:"timeline_events"`
+	CodeupSyncInSec   int                 `json:"codeup_sync_pending_sec"`
+	BetaHealth        *BetaHealthSnapshot `json:"beta_health,omitempty"`
 }
 
 type reviewJob struct {
@@ -572,6 +573,7 @@ type Bot struct {
 	localCheckMu    sync.Mutex
 	codeupSyncTimer *time.Timer
 	codeupSyncAt    time.Time
+	betaHealth      *BetaHealthSnapshot
 
 	wakeScan chan struct{}
 	jobCh    chan reviewJob
@@ -1563,6 +1565,7 @@ func (b *Bot) scanOnce() int {
 						if errM == nil {
 							b.log(fmt.Sprintf("🎉 CI 已变绿，自动补合并 %s#%d（%s）", short, pr.Number, label))
 							go b.cleanupMergedWorktrees(cfg, repo, pr.HeadRefName)
+							go b.fetchLocalBaseBranch(cfg, repo, pr.BaseRefName)
 							b.scheduleCodeupSync(cfg, repo, pr.BaseRefName)
 							b.appendEvent(TimelineEvent{
 								Kind:    "done",
@@ -2351,6 +2354,7 @@ func (b *Bot) watchAndMergePR(repo string, pr GHPR, sha8 string) {
 			if errM == nil {
 				b.log(fmt.Sprintf("🎉 CI 已变绿，后台自动合并 %s#%d（%s）", short, pr.Number, label))
 				go b.cleanupMergedWorktrees(cfg, repo, pr.HeadRefName)
+				go b.fetchLocalBaseBranch(cfg, repo, pr.BaseRefName)
 				b.scheduleCodeupSync(cfg, repo, pr.BaseRefName)
 				b.appendEvent(TimelineEvent{
 					Kind:    "done",
@@ -2734,6 +2738,7 @@ func (b *Bot) executeReview(workerID int, job reviewJob) {
 						finishStep("done", mergeNote)
 						b.log(fmt.Sprintf("[Worker #%d] 🎉 %s#%d %s", workerID, short, pr.Number, mergeNote))
 						go b.cleanupMergedWorktrees(cfg, repo, pr.HeadRefName)
+						go b.fetchLocalBaseBranch(cfg, repo, pr.BaseRefName)
 						b.scheduleCodeupSync(cfg, repo, pr.BaseRefName)
 					} else {
 						mergeNote = "自动合并失败: " + truncate(strings.TrimSpace(stderr), 140)
@@ -3072,6 +3077,7 @@ func (b *Bot) snapshot() Snapshot {
 		ChatMessages:      chats,
 		TimelineEvents:    events,
 		CodeupSyncInSec:   codeupIn,
+		BetaHealth:        b.betaHealth,
 	}
 }
 
@@ -3141,6 +3147,7 @@ func main() {
 	}
 
 	go bot.pollerLoop()
+	go bot.startBetaSentinel()
 	for i := 1; i <= conc; i++ {
 		go bot.workerLoop(i)
 	}
@@ -3461,7 +3468,56 @@ func main() {
 			return
 		}
 		go bot.syncCodeupNow(bot.reloadConfig())
-		writeJSON(w, 200, map[string]any{"ok": true, "message": "已触发立即同步 koklam-plus develop 到 Codeup"})
+		writeJSON(w, 200, map[string]any{"ok": true, "message": "已触发立即部署/同步 Beta"})
+	})
+	mux.HandleFunc("/api/pr-ready", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeJSON(w, 405, map[string]any{"ok": false})
+			return
+		}
+		var req struct {
+			Repo      string `json:"repo"`
+			Number    int    `json:"number"`
+			AllDrafts bool   `json:"all_drafts"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		ok, msg, cnt := bot.markPRReady(strings.TrimSpace(req.Repo), req.Number, req.AllDrafts)
+		code := 200
+		if !ok {
+			code = 500
+		}
+		writeJSON(w, code, map[string]any{"ok": ok, "message": msg, "count": cnt})
+	})
+	mux.HandleFunc("/api/daily-digest", func(w http.ResponseWriter, r *http.Request) {
+		day := r.URL.Query().Get("day")
+		writeJSON(w, 200, bot.buildDailyDigest(day))
+	})
+	mux.HandleFunc("/api/beta-health", func(w http.ResponseWriter, r *http.Request) {
+		snap := bot.checkBetaHealthOnce()
+		bot.mu.Lock()
+		bot.betaHealth = &snap
+		bot.mu.Unlock()
+		writeJSON(w, 200, snap)
+	})
+	mux.HandleFunc("/api/beta-rollback", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeJSON(w, 405, map[string]any{"ok": false})
+			return
+		}
+		var req struct {
+			Image string `json:"image"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		go bot.rollbackBeta(req.Image)
+		writeJSON(w, 200, map[string]any{"ok": true, "message": "已启动 Beta 回滚，请留意系统通知与动态"})
+	})
+	mux.HandleFunc("/api/beta-logs", func(w http.ResponseWriter, r *http.Request) {
+		ok, txt := bot.fetchBetaLogs(80)
+		code := 200
+		if !ok {
+			code = 500
+		}
+		writeJSON(w, code, map[string]any{"ok": ok, "logs": txt})
 	})
 	mux.HandleFunc("/api/merge", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
@@ -3504,6 +3560,7 @@ func main() {
 			return
 		}
 		go bot.cleanupMergedWorktrees(cfg, repo, prMeta.HeadRefName)
+		go bot.fetchLocalBaseBranch(cfg, repo, prMeta.BaseRefName)
 		bot.scheduleCodeupSync(cfg, repo, prMeta.BaseRefName)
 		bot.mu.Lock()
 		kept := bot.openPRs[:0]

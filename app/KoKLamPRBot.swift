@@ -140,6 +140,34 @@ struct TimelineEventItem: Codable, Identifiable, Equatable, Sendable {
     let url: String?
 }
 
+struct BetaServiceStatus: Codable, Identifiable, Equatable, Sendable {
+    var id: String { name }
+    let name: String
+    let label: String
+    let image: String
+    let status: String
+    let healthy: Bool
+}
+
+struct BetaHealthSnapshot: Codable, Equatable, Sendable {
+    let checked_at: String
+    let reachable: Bool
+    let all_healthy: Bool
+    let current_image: String
+    let services: [BetaServiceStatus]
+    let rollback_images: [String]?
+    let error: String?
+}
+
+struct DailyDigestResponse: Codable, Sendable {
+    let ok: Bool
+    let day: String
+    let review_count: Int
+    let pr_count: Int
+    let merged_count: Int
+    let markdown: String
+}
+
 struct BotSnapshot: Codable, Equatable, Sendable {
     let status: String
     let paused: Bool
@@ -159,6 +187,7 @@ struct BotSnapshot: Codable, Equatable, Sendable {
     let chat_messages: [ChatMessageItem]?
     let timeline_events: [TimelineEventItem]?
     let codeup_sync_pending_sec: Int?
+    let beta_health: BetaHealthSnapshot?
 }
 
 struct PipelineStep: Codable, Equatable, Sendable {
@@ -327,6 +356,7 @@ final class BotStore: ObservableObject {
     @Published var chatMessages: [ChatMessageItem] = []
     @Published var timelineEvents: [TimelineEventItem] = []
     @Published var codeupSyncPendingSec: Int = 0
+    @Published var betaHealth: BetaHealthSnapshot?
     @Published var toastMessage: String?
     @Published var lastError: String?
 
@@ -524,6 +554,7 @@ final class BotStore: ObservableObject {
                 for ev in evs where !oldIDs.contains(ev.id) {
                     let actor = ev.actor ?? ""
                     let isBeta = actor == "Beta 部署" || actor == "Beta 同步"
+                    let isSentinel = actor == "Beta 哨兵"
                     let isAutoMerge = actor == "自动合并" || actor == "自动补合并"
                     if isBeta && ev.kind == "done" {
                         NotificationDelegate.shared.send(
@@ -536,6 +567,13 @@ final class BotStore: ObservableObject {
                         NotificationDelegate.shared.send(
                             title: "❌ Beta 部署失败",
                             subtitle: ev.pill ?? "koklam-plus",
+                            body: ev.summary,
+                            sound: "Basso"
+                        )
+                    } else if isSentinel && (ev.kind == "error" || ev.kind == "failed") {
+                        NotificationDelegate.shared.send(
+                            title: "🚨 Beta 服务异常",
+                            subtitle: ev.pill ?? "Beta 哨兵",
                             body: ev.summary,
                             sound: "Basso"
                         )
@@ -553,6 +591,65 @@ final class BotStore: ObservableObject {
         }
         let cSec = d.codeup_sync_pending_sec ?? 0
         if codeupSyncPendingSec != cSec { codeupSyncPendingSec = cSec }
+        if betaHealth != d.beta_health { betaHealth = d.beta_health }
+    }
+
+    func markPRReady(repo: String = "", number: Int = 0, allDrafts: Bool = false) {
+        Task {
+            let ok = await post(path: "api/pr-ready", body: [
+                "repo": repo,
+                "number": number,
+                "all_drafts": allDrafts
+            ])
+            showToast(ok ? (allDrafts ? "🚀 已将全部草稿转为正式 PR" : "🚀 已转为正式 PR，即将自动审合") : "转正式失败，请检查 gh 权限")
+            refreshNow()
+        }
+    }
+
+    func fetchDailyDigest(day: String = "") async -> DailyDigestResponse? {
+        var urlStr = "http://127.0.0.1:18787/api/daily-digest"
+        if !day.isEmpty { urlStr += "?day=\(day)" }
+        guard let url = URL(string: urlStr) else { return nil }
+        do {
+            let (data, _) = try await localSession.data(from: url)
+            return try JSONDecoder().decode(DailyDigestResponse.self, from: data)
+        } catch {
+            return nil
+        }
+    }
+
+    func refreshBetaHealthNow() async -> BetaHealthSnapshot? {
+        guard let url = URL(string: "http://127.0.0.1:18787/api/beta-health") else { return nil }
+        do {
+            let (data, _) = try await localSession.data(from: url)
+            let snap = try JSONDecoder().decode(BetaHealthSnapshot.self, from: data)
+            betaHealth = snap
+            return snap
+        } catch {
+            return nil
+        }
+    }
+
+    func rollbackBeta(image: String = "") {
+        Task {
+            let ok = await post(path: "api/beta-rollback", body: ["image": image])
+            showToast(ok ? "⏪ 已触发 Beta 回滚，约 10 秒完成" : "触发回滚失败")
+            refreshNow()
+        }
+    }
+
+    func fetchBetaLogs() async -> String {
+        guard let url = URL(string: "http://127.0.0.1:18787/api/beta-logs") else { return "URL 错误" }
+        do {
+            let (data, _) = try await localSession.data(from: url)
+            if let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let logs = obj["logs"] as? String {
+                return logs
+            }
+            return "无日志输出"
+        } catch {
+            return "拉取 Beta 日志失败：\(error.localizedDescription)"
+        }
     }
 
     func sendChat(_ text: String) {
@@ -2582,6 +2679,13 @@ struct MainStreamWindowView: View {
     @State private var showOpenPRsSheet = false
     @State private var showLogsSheet = false
     @State private var showSettings = false
+    @State private var showDigestSheet = false
+    @State private var showBetaHealthSheet = false
+    @State private var digestMarkdown = ""
+    @State private var digestLoading = false
+    @State private var betaLogsText = ""
+    @State private var betaLogsLoading = false
+    @State private var betaHealthRefreshing = false
     @State private var showAllChat = false
     @State private var timelinePage = 0
     @State private var historyPage = 0
@@ -2641,6 +2745,12 @@ struct MainStreamWindowView: View {
         .sheet(isPresented: $showLogsSheet) {
             logsSheetView
         }
+        .sheet(isPresented: $showDigestSheet) {
+            dailyDigestSheetView
+        }
+        .sheet(isPresented: $showBetaHealthSheet) {
+            betaHealthSheetView
+        }
     }
 
     // MARK: - Top Bar (Orca centered pill + clean controls)
@@ -2694,6 +2804,31 @@ struct MainStreamWindowView: View {
             }
             .buttonStyle(.plain)
 
+            Button {
+                showBetaHealthSheet = true
+            } label: {
+                let bh = store.betaHealth
+                let dotCol: Color = {
+                    guard let bh = bh else { return .gray }
+                    if !bh.reachable { return .orange }
+                    return bh.all_healthy ? .green : .red
+                }()
+                HStack(spacing: 4) {
+                    Circle().fill(dotCol).frame(width: 6, height: 6)
+                    Text("Beta")
+                        .font(.system(size: 11, weight: .medium))
+                        .lineLimit(1)
+                        .fixedSize()
+                }
+                .foregroundStyle(.white.opacity(0.86))
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(Color.white.opacity(0.06), in: Capsule())
+                .overlay(Capsule().strokeBorder(dotCol.opacity(0.32), lineWidth: 0.7))
+            }
+            .buttonStyle(.plain)
+            .help("Beta 线上体检、日志与一键回滚")
+
             Spacer(minLength: 8)
 
             // Right: concise primary controls + overflow menu
@@ -2720,6 +2855,13 @@ struct MainStreamWindowView: View {
             iconBtn("gearshape", help: "设置") { showSettings = true }
 
             Menu {
+                Button { showDigestSheet = true } label: {
+                    Label("今日变更与提测汇总", systemImage: "doc.on.clipboard")
+                }
+                Button { showBetaHealthSheet = true } label: {
+                    Label("Beta 体检与一键回滚", systemImage: "stethoscope")
+                }
+                Divider()
                 Button { store.triggerPOSBuild() } label: {
                     Label("一键打包收银机 APK", systemImage: "shippingbox")
                 }
@@ -3129,6 +3271,21 @@ struct MainStreamWindowView: View {
                         .font(.system(size: 12, weight: .medium))
                         .foregroundStyle(.white.opacity(0.6))
                     Spacer()
+                    Button {
+                        showDigestSheet = true
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "doc.on.clipboard")
+                                .font(.system(size: 10))
+                            Text("今日汇总")
+                                .font(.system(size: 11, weight: .medium))
+                        }
+                        .foregroundStyle(.cyan.opacity(0.9))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3.5)
+                        .background(Color.cyan.opacity(0.14), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
                     if totalPages > 1 {
                         paginationBar(
                             page: safePage,
@@ -3971,10 +4128,16 @@ struct MainStreamWindowView: View {
                     Image(systemName: "info.circle")
                         .font(.system(size: 11))
                         .foregroundStyle(.yellow.opacity(0.8))
-                    Text("草稿 PR 默认跳过自动审计与自动合并；可点右侧「评审」手动审，或在 GitHub 转为 Ready 后自动处理。")
+                    Text("草稿 PR 默认跳过自动审合；可点右侧「转正式」或一键全部放行。")
                         .font(.system(size: 11))
                         .foregroundStyle(.white.opacity(0.55))
                     Spacer()
+                    Button("一键全转正式 (\(draftPRs.count))") {
+                        store.markPRReady(allDrafts: true)
+                        selectedOpenPRFilter = .ready
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.mini)
                 }
                 .padding(.horizontal, 14)
                 .padding(.bottom, 8)
@@ -4026,6 +4189,13 @@ struct MainStreamWindowView: View {
                                         .foregroundStyle(.secondary)
                                 }
                                 Spacer()
+                                if pr.is_draft {
+                                    Button("转正式") {
+                                        store.markPRReady(repo: pr.repo, number: pr.number)
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                    .controlSize(.small)
+                                }
                                 Button("评审") {
                                     selectedSegment = .running
                                     store.triggerManualReview(repo: pr.repo, number: pr.number, note: "", agentSession: "")
@@ -4077,6 +4247,200 @@ struct MainStreamWindowView: View {
             }
         }
         .frame(width: isPopover ? 500 : 620, height: 460)
+    }
+
+    private var dailyDigestSheetView: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Label("今日变更与提测汇总", systemImage: "doc.on.clipboard")
+                    .font(.system(size: 14, weight: .bold))
+                Spacer()
+                Button("一键复制") {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(digestMarkdown, forType: .string)
+                    store.showToast("📋 已复制今日变更与提测汇总到剪贴板")
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .disabled(digestMarkdown.isEmpty || digestLoading)
+                Button("关闭") { showDigestSheet = false }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+            }
+            .padding(14)
+            Divider().opacity(0.2)
+            if digestLoading {
+                ProgressView("正在汇总今日合并记录与待测清单...")
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                ScrollView {
+                    Text(digestMarkdown.isEmpty ? "暂无数据" : digestMarkdown)
+                        .font(.system(size: 12, design: .monospaced))
+                        .foregroundStyle(.white.opacity(0.86))
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(14)
+                }
+            }
+        }
+        .frame(width: isPopover ? 500 : 620, height: 460)
+        .task {
+            digestLoading = true
+            let dayArg = (selectedHistoryDay != "ALL" && selectedHistoryDay.contains("-")) ? selectedHistoryDay : ""
+            if let res = await store.fetchDailyDigest(day: dayArg) {
+                digestMarkdown = res.markdown
+            } else {
+                digestMarkdown = "汇总失败，请确认后台服务运行正常。"
+            }
+            digestLoading = false
+        }
+    }
+
+    private var betaHealthSheetView: some View {
+        let bh = store.betaHealth
+        let rollbackList = (bh?.rollback_images ?? []).filter { $0 != bh?.current_image }
+        return VStack(spacing: 0) {
+            HStack {
+                Label("Beta 线上体检与一键回滚", systemImage: "stethoscope")
+                    .font(.system(size: 14, weight: .bold))
+                Spacer()
+                Button(betaHealthRefreshing ? "巡检中..." : "刷新状态") {
+                    betaHealthRefreshing = true
+                    Task {
+                        _ = await store.refreshBetaHealthNow()
+                        betaHealthRefreshing = false
+                    }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(betaHealthRefreshing)
+                Button("关闭") { showBetaHealthSheet = false }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+            }
+            .padding(14)
+            Divider().opacity(0.2)
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    if let bh = bh {
+                        // Services list
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack {
+                                Text("核心容器状态")
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundStyle(.secondary)
+                                Spacer()
+                                Text(bh.reachable ? (bh.all_healthy ? "全部健康" : "存在异常") : "SSH 不可达")
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .foregroundStyle(bh.reachable ? (bh.all_healthy ? .green : .red) : .orange)
+                            }
+                            ForEach(bh.services) { svc in
+                                HStack(spacing: 8) {
+                                    Image(systemName: svc.healthy ? "checkmark.circle.fill" : "xmark.circle.fill")
+                                        .foregroundStyle(svc.healthy ? .green : .red)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text("\(svc.label) (\(svc.name))")
+                                            .font(.system(size: 12, weight: .medium))
+                                        Text("\(svc.status) · \(svc.image)")
+                                            .font(.system(size: 10.5, design: .monospaced))
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(1)
+                                    }
+                                    Spacer()
+                                }
+                                .padding(9)
+                                .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 8))
+                            }
+                        }
+
+                        // Rollback section
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack {
+                                Text("一键回滚历史版本（约 10 秒）")
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundStyle(.secondary)
+                                Spacer()
+                                if let firstPrev = rollbackList.first {
+                                    Button("回滚上一版") {
+                                        store.rollbackBeta(image: firstPrev)
+                                        showBetaHealthSheet = false
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                    .tint(.orange)
+                                    .controlSize(.small)
+                                }
+                            }
+                            if rollbackList.isEmpty {
+                                Text("暂无可回滚的更早 beta-local 镜像（再发 1 个版本后即可一键回滚）。")
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(.secondary)
+                            } else {
+                                ForEach(rollbackList, id: \.self) { img in
+                                    HStack {
+                                        Text(img)
+                                            .font(.system(size: 11.5, design: .monospaced))
+                                            .foregroundStyle(.white.opacity(0.85))
+                                        Spacer()
+                                        Button("切回此版") {
+                                            store.rollbackBeta(image: img)
+                                            showBetaHealthSheet = false
+                                        }
+                                        .buttonStyle(.bordered)
+                                        .controlSize(.mini)
+                                    }
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 6)
+                                    .background(Color.white.opacity(0.04), in: RoundedRectangle(cornerRadius: 7))
+                                }
+                            }
+                        }
+
+                        // Live server logs preview
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack {
+                                Text("Beta 主服务最近日志")
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundStyle(.secondary)
+                                Spacer()
+                                Button(betaLogsLoading ? "拉取中..." : "拉取最新 80 行") {
+                                    betaLogsLoading = true
+                                    Task {
+                                        betaLogsText = await store.fetchBetaLogs()
+                                        betaLogsLoading = false
+                                    }
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.mini)
+                                .disabled(betaLogsLoading)
+                            }
+                            if !betaLogsText.isEmpty {
+                                Text(betaLogsText)
+                                    .font(.system(size: 10, design: .monospaced))
+                                    .foregroundStyle(.white.opacity(0.75))
+                                    .textSelection(.enabled)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .padding(8)
+                                    .background(Color.black.opacity(0.35), in: RoundedRectangle(cornerRadius: 7))
+                            }
+                        }
+                    } else {
+                        ProgressView("正在体检 Beta 服务器...")
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 40)
+                    }
+                }
+                .padding(14)
+            }
+        }
+        .frame(width: isPopover ? 500 : 600, height: 500)
+        .task {
+            if store.betaHealth == nil {
+                betaHealthRefreshing = true
+                _ = await store.refreshBetaHealthNow()
+                betaHealthRefreshing = false
+            }
+        }
     }
 
     private func formatDuration(_ sec: Int) -> String {

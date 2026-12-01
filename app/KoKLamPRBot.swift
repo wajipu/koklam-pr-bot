@@ -753,17 +753,57 @@ final class BotStore: ObservableObject {
         }
     }
 
+    private var activeBetaDeploy: ActiveTask? {
+        activeTasks.first { $0.id.hasPrefix("beta-deploy|") }
+    }
+
+    private func formatMenuDuration(_ sec: Int) -> String {
+        if sec < 60 { return "\(sec)s" }
+        return "\(sec / 60)m\(sec % 60)s"
+    }
+
     var menuBarText: String {
         guard connected else { return "" }
+        if let dep = activeBetaDeploy {
+            let phase: String = {
+                if let running = dep.steps?.first(where: { $0.status == "running" }) {
+                    switch running.name {
+                    case "拉取代码": return "拉取"
+                    case "Maven 打包": return "打包"
+                    case "上传产物": return "上传"
+                    case "构镜像重启": return "重启"
+                    default: return running.name
+                    }
+                }
+                return "部署"
+            }()
+            return "Beta \(phase) \(formatMenuDuration(dep.elapsed_sec))"
+        }
         if !pendingDecisions.isEmpty { return "待批 \(pendingDecisions.count)" }
         if !activeTasks.isEmpty { return "\(activeTasks.count)/\(concurrency)" }
+        if codeupSyncPendingSec > 0 {
+            return "Beta \(formatMenuDuration(codeupSyncPendingSec))"
+        }
         return ""
     }
 
     var menuBarSymbol: String {
         guard connected else { return "exclamationmark.triangle" }
+        if let dep = activeBetaDeploy {
+            if let running = dep.steps?.first(where: { $0.status == "running" }) {
+                switch running.name {
+                case "拉取代码": return "arrow.down.circle.fill"
+                case "Maven 打包": return "shippingbox.fill"
+                case "上传产物": return "arrow.up.circle.fill"
+                case "构镜像重启": return "arrow.triangle.2.circlepath.circle.fill"
+                default: break
+                }
+            }
+            return "arrow.up.circle.fill"
+        }
         if !pendingDecisions.isEmpty { return "questionmark.bubble.fill" }
         if !activeTasks.isEmpty { return "bolt.circle.fill" }
+        if codeupSyncPendingSec > 0 { return "clock.fill" }
         if paused { return "pause.circle" }
         return "checkmark.bubble.fill"
     }

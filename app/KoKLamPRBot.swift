@@ -3434,29 +3434,54 @@ struct MainStreamWindowView: View {
         let isExp = expandedIDs.contains("ev-\(ev.id)")
         let hasDetail = !(ev.detail ?? "").isEmpty
         let isStart = ev.kind == "started" || ev.kind == "fix_started"
-        let isFix = ev.kind.hasPrefix("fix_")
-        let dotColor: Color = {
-            switch ev.kind {
-            case "fix_started": return .yellow
-            case "fix_done": return .green
-            case "fix_failed", "failed": return .red
-            case "started": return .orange
-            case "done": return .cyan
-            default: return .white.opacity(0.45)
+        let isRunningNow: Bool = {
+            guard isStart else { return false }
+            if ev.actor == "Beta 部署" {
+                return store.activeTasks.contains { $0.id.hasPrefix("beta-deploy|") }
             }
+            if let r = ev.repo, let n = ev.number, n > 0 {
+                return store.activeTasks.contains { $0.repo == r && $0.number == n }
+            }
+            return false
+        }()
+        let iconSpec: (name: String, color: Color) = {
+            if ev.kind == "error" || ev.kind == "failed" || ev.kind == "fix_failed" {
+                return ("xmark.circle.fill", .red)
+            }
+            if isStart {
+                return ("play.circle", .white.opacity(0.42))
+            }
+            if ev.summary.contains("CHANGES_REQUESTED") {
+                return ("exclamationmark.triangle.fill", .orange)
+            }
+            if ev.summary.contains("NEEDS_DECISION") {
+                return ("questionmark.circle.fill", .yellow)
+            }
+            if ev.kind == "done" || ev.kind == "fix_done" {
+                return ("checkmark.circle.fill", .green)
+            }
+            return ("circle.fill", .white.opacity(0.45))
         }()
         return VStack(alignment: .leading, spacing: 5) {
             Button {
                 if hasDetail { toggleExpand("ev-\(ev.id)") }
             } label: {
-                HStack(spacing: 6) {
-                    Image(systemName: isFix ? "wrench.and.screwdriver" : "sparkles")
-                        .font(.system(size: 11))
-                        .foregroundStyle(dotColor)
+                HStack(spacing: 7) {
+                    if isRunningNow {
+                        ProgressView()
+                            .controlSize(.mini)
+                            .scaleEffect(0.65)
+                            .frame(width: 14, height: 14)
+                    } else {
+                        Image(systemName: iconSpec.name)
+                            .font(.system(size: 13))
+                            .foregroundStyle(iconSpec.color)
+                            .frame(width: 14, height: 14)
+                    }
                     if isStart {
-                        Text("Started")
-                            .font(.system(size: 12))
-                            .foregroundStyle(.white.opacity(0.48))
+                        Text(isRunningNow ? "进行中" : "Started")
+                            .font(.system(size: 11.5, weight: isRunningNow ? .semibold : .regular))
+                            .foregroundStyle(isRunningNow ? Color.cyan : .white.opacity(0.45))
                     }
                     if let actor = ev.actor, !actor.isEmpty {
                         Text(actor)
@@ -3465,7 +3490,7 @@ struct MainStreamWindowView: View {
                     }
                     Text(ev.summary)
                         .font(.system(size: 12.5))
-                        .foregroundStyle(.white.opacity(0.68))
+                        .foregroundStyle(.white.opacity(0.72))
                         .lineLimit(1)
                     if hasDetail {
                         Image(systemName: isExp ? "chevron.down" : "chevron.right")

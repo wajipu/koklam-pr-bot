@@ -513,6 +513,13 @@ func (b *Bot) syncCodeupNow(cfg Config) (bool, string) {
 		}
 
 		b.log(fmt.Sprintf("🚀 启动本机中枢直发 Beta（%s）：%s", commitSummary, scriptPath))
+		b.appendEvent(TimelineEvent{
+			Kind:    "started",
+			Actor:   "Beta 部署",
+			Pill:    "koklam-plus@" + commitSha8,
+			Summary: fmt.Sprintf("本机中枢正在构建并部署 Beta（%s）...", commitSummary),
+			Repo:    repo,
+		})
 		ctxD, cancelD := context.WithTimeout(context.Background(), 12*time.Minute)
 		defer cancelD()
 

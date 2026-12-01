@@ -291,6 +291,9 @@ type Config struct {
 	PiBin                string                     `json:"pi_bin"`
 	OpencodeBin          string                     `json:"opencode_bin"`
 	CustomAgents         map[string]CustomAgentSpec `json:"custom_agents"`
+	BetaDeployMode       string                     `json:"beta_deploy_mode"`      // local_script | codeup | disabled
+	BetaDeployScript     string                     `json:"beta_deploy_script"`    // e.g. ~/.koklam-pr-bot/scripts/deploy-koklam-beta.sh
+	BetaDebounceMinutes  *int                       `json:"beta_debounce_minutes"` // default 5
 }
 
 func boolDefault(p *bool, def bool) bool {
@@ -3277,11 +3280,18 @@ func main() {
 			}
 		}
 
-		// 0.5 Trigger immediate Beta (Codeup) sync
-		if strings.Contains(lower, "同步 beta") || strings.Contains(lower, "同步beta") || strings.Contains(lower, "同步 codeup") || strings.Contains(lower, "同步codeup") {
-			go bot.syncCodeupNow(bot.reloadConfig())
-			msg := "已触发立即同步 `koklam-plus develop` 到 Codeup，完成后会通知并触发云效 Beta 部署。"
-			bot.appendChat("assistant", msg, "Beta 同步")
+		// 0.5 Trigger immediate Beta deploy / Codeup sync
+		if strings.Contains(lower, "部署 beta") || strings.Contains(lower, "部署beta") || strings.Contains(lower, "同步 beta") || strings.Contains(lower, "同步beta") || strings.Contains(lower, "同步 codeup") || strings.Contains(lower, "同步codeup") {
+			cfgNow := bot.reloadConfig()
+			mode := bot.effectiveBetaMode(cfgNow)
+			go bot.syncCodeupNow(cfgNow)
+			msg := "已触发本机中枢直发 Beta 部署脚本，完成后会通知（可在「进行中」查看进度）。"
+			if mode == "codeup" {
+				msg = "已触发立即同步 `koklam-plus develop` 到 Codeup，完成后会触发云效 Beta 部署。"
+			} else if mode == "disabled" {
+				msg = "当前设置中 Beta 自动部署已关闭，请在「设置 → Beta 自动部署」开启后再触发。"
+			}
+			bot.appendChat("assistant", msg, "Beta 部署")
 			writeJSON(w, 200, map[string]any{"ok": true, "message": msg})
 			return
 		}
@@ -3610,6 +3620,9 @@ func main() {
 				"reasoning_effort":      cfg.ReasoningEffort,
 				"poll_interval_seconds": intDefault(cfg.PollIntervalSeconds, 120),
 				"concurrency":           intDefault(cfg.Concurrency, 3),
+				"beta_deploy_mode":      bot.effectiveBetaMode(cfg),
+				"beta_deploy_script":    bot.effectiveBetaScript(cfg),
+				"beta_debounce_minutes": bot.effectiveBetaDebounceMin(cfg),
 				"config_path":           bot.configPath,
 			})
 		case http.MethodPost:
@@ -3633,6 +3646,9 @@ func main() {
 				ReasoningEffort     *string            `json:"reasoning_effort"`
 				PollIntervalSeconds *int               `json:"poll_interval_seconds"`
 				Concurrency         *int               `json:"concurrency"`
+				BetaDeployMode      *string            `json:"beta_deploy_mode"`
+				BetaDeployScript    *string            `json:"beta_deploy_script"`
+				BetaDebounceMinutes *int               `json:"beta_debounce_minutes"`
 			}
 			if err := json.NewDecoder(r.Body).Decode(&patch); err != nil {
 				writeJSON(w, 400, map[string]any{"ok": false, "message": "JSON 解析失败"})
@@ -3695,6 +3711,19 @@ func main() {
 			}
 			if patch.Concurrency != nil && *patch.Concurrency >= 1 && *patch.Concurrency <= 8 {
 				cfg.Concurrency = *patch.Concurrency
+			}
+			if patch.BetaDeployMode != nil {
+				m := strings.ToLower(strings.TrimSpace(*patch.BetaDeployMode))
+				if m == "local_script" || m == "codeup" || m == "disabled" {
+					cfg.BetaDeployMode = m
+				}
+			}
+			if patch.BetaDeployScript != nil {
+				cfg.BetaDeployScript = strings.TrimSpace(*patch.BetaDeployScript)
+			}
+			if patch.BetaDebounceMinutes != nil && *patch.BetaDebounceMinutes >= 0 && *patch.BetaDebounceMinutes <= 60 {
+				v := *patch.BetaDebounceMinutes
+				cfg.BetaDebounceMinutes = &v
 			}
 			bot.mu.Lock()
 			bot.cfg = cfg

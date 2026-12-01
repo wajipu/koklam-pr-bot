@@ -286,6 +286,9 @@ struct BotConfigPayload: Codable, Equatable, Sendable {
     var reasoning_effort: String
     var poll_interval_seconds: Int
     var concurrency: Int
+    var beta_deploy_mode: String?
+    var beta_deploy_script: String?
+    var beta_debounce_minutes: Int?
     var config_path: String?
 }
 
@@ -1981,6 +1984,9 @@ struct SettingsSheetView: View {
     @State private var reviewModelText = ""
     @State private var discoveredModels: [String: [String]] = [:]
     @State private var liveCommentOn = true
+    @State private var betaDeployMode = "local_script"
+    @State private var betaDeployScript = "~/.koklam-pr-bot/scripts/deploy-koklam-beta.sh"
+    @State private var betaDebounceMin = 5
     @State private var saving = false
 
     private let efforts = ["low", "medium", "high", "max"]
@@ -2029,6 +2035,73 @@ struct SettingsSheetView: View {
                         .toggleStyle(.switch)
                         .controlSize(.small)
                         .font(.system(size: 12.5))
+
+                        Divider().opacity(0.25)
+
+                        // Beta Auto-Deploy (Local Hub vs Codeup/Yunxiao)
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack {
+                                Text("Beta 自动部署（koklam-plus）")
+                                    .font(.system(size: 11.5, weight: .semibold))
+                                    .foregroundStyle(.secondary)
+                                Spacer()
+                                Button("立即部署") {
+                                    store.sendChat("部署 Beta")
+                                    onClose()
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.mini)
+                                .disabled(betaDeployMode == "disabled")
+                            }
+
+                            HStack(spacing: 4) {
+                                ForEach([("local_script", "本机脚本直发"), ("codeup", "推 Codeup 走云效"), ("disabled", "关闭")], id: \.0) { pair in
+                                    let sel = betaDeployMode == pair.0
+                                    Button(pair.1) {
+                                        betaDeployMode = pair.0
+                                    }
+                                    .buttonStyle(.plain)
+                                    .font(.system(size: 11, weight: sel ? .semibold : .regular))
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 5)
+                                    .background(sel ? Color.accentColor : Color.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 6))
+                                    .foregroundStyle(sel ? .white : .primary)
+                                }
+                            }
+
+                            if betaDeployMode != "disabled" {
+                                Stepper(value: $betaDebounceMin, in: 0...30) {
+                                    HStack {
+                                        Text("合并防抖等待").font(.system(size: 12))
+                                        Spacer()
+                                        Text(betaDebounceMin == 0 ? "立即（0 分钟）" : "\(betaDebounceMin) 分钟")
+                                            .font(.system(size: 12, design: .monospaced))
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
+                            }
+
+                            if betaDeployMode == "local_script" {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    HStack {
+                                        Text("自动部署脚本路径").font(.system(size: 11.5)).foregroundStyle(.secondary)
+                                        Spacer()
+                                        Button("打开脚本") {
+                                            let expanded = (betaDeployScript as NSString).expandingTildeInPath
+                                            NSWorkspace.shared.open(URL(fileURLWithPath: expanded))
+                                        }
+                                        .buttonStyle(.bordered)
+                                        .controlSize(.mini)
+                                    }
+                                    TextField("~/.koklam-pr-bot/scripts/deploy-koklam-beta.sh", text: $betaDeployScript)
+                                        .textFieldStyle(.roundedBorder)
+                                        .font(.system(size: 11, design: .monospaced))
+                                    Text("默认本机 Maven 并行打包 → rsync 上传 → Beta 服务器原地构镜像并重启容器（约 1.5 分钟，自动清工作区与缓存）")
+                                        .font(.system(size: 10.5))
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                        }
 
                         Divider().opacity(0.25)
 
@@ -2260,6 +2333,9 @@ struct SettingsSheetView: View {
                     current.live_status_comment = liveCommentOn
                     current.github_app_id = appIDText.trimmingCharacters(in: .whitespacesAndNewlines)
                     current.github_app_private_key = appKeyPathText.trimmingCharacters(in: .whitespacesAndNewlines)
+                    current.beta_deploy_mode = betaDeployMode
+                    current.beta_deploy_script = betaDeployScript.trimmingCharacters(in: .whitespacesAndNewlines)
+                    current.beta_debounce_minutes = betaDebounceMin
                     saving = true
                     Task {
                         _ = await store.saveConfig(current)
@@ -2285,6 +2361,9 @@ struct SettingsSheetView: View {
             liveCommentOn = loaded?.live_status_comment ?? true
             appIDText = loaded?.github_app_id ?? ""
             appKeyPathText = loaded?.github_app_private_key ?? ""
+            betaDeployMode = (loaded?.beta_deploy_mode?.isEmpty == false ? loaded?.beta_deploy_mode : nil) ?? "local_script"
+            betaDeployScript = (loaded?.beta_deploy_script?.isEmpty == false ? loaded?.beta_deploy_script : nil) ?? "~/.koklam-pr-bot/scripts/deploy-koklam-beta.sh"
+            betaDebounceMin = loaded?.beta_debounce_minutes ?? 5
         }
     }
 }
@@ -3573,7 +3652,7 @@ struct MainStreamWindowView: View {
             // Quick prompt chips + Beta sync countdown + today token usage
             HStack(spacing: 8) {
                 quickChip("open 都看下吧")
-                quickChip("🚀 同步 Beta")
+                quickChip("🚀 部署 Beta")
                 quickChip("📦 打包收银机")
                 if store.codeupSyncPendingSec > 0 {
                     Button {

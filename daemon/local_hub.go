@@ -363,21 +363,65 @@ func (b *Bot) runPreMergeGates(cfg Config, gh, repo string, pr GHPR, onProgress 
 	}
 }
 
-// scheduleCodeupSync debounces koklam-plus develop pushes to Codeup (5 min) to batch consecutive merges.
+func (b *Bot) effectiveBetaMode(cfg Config) string {
+	m := strings.ToLower(strings.TrimSpace(cfg.BetaDeployMode))
+	switch m {
+	case "local_script", "codeup", "disabled":
+		return m
+	default:
+		return "local_script"
+	}
+}
+
+func (b *Bot) effectiveBetaScript(cfg Config) string {
+	s := strings.TrimSpace(cfg.BetaDeployScript)
+	if s == "" {
+		s = filepath.Join(b.dataDir, "scripts", "deploy-koklam-beta.sh")
+	}
+	return expandHome(s)
+}
+
+func (b *Bot) effectiveBetaDebounceMin(cfg Config) int {
+	if cfg.BetaDebounceMinutes == nil {
+		return 5
+	}
+	if *cfg.BetaDebounceMinutes < 0 {
+		return 0
+	}
+	return *cfg.BetaDebounceMinutes
+}
+
+// scheduleCodeupSync debounces koklam-plus develop Beta deployment (local script or Codeup push).
 func (b *Bot) scheduleCodeupSync(cfg Config, repo, baseBranch string) {
 	if !strings.EqualFold(repo, "koklam-saas/koklam-plus") || baseBranch != "develop" {
 		return
 	}
+	mode := b.effectiveBetaMode(cfg)
+	if mode == "disabled" {
+		return
+	}
+	debMin := b.effectiveBetaDebounceMin(cfg)
+	delay := time.Duration(debMin) * time.Minute
 	b.mu.Lock()
 	if b.codeupSyncTimer != nil {
 		b.codeupSyncTimer.Stop()
 	}
-	b.codeupSyncAt = time.Now().Add(5 * time.Minute)
-	b.codeupSyncTimer = time.AfterFunc(5*time.Minute, func() {
+	if delay <= 0 {
+		b.codeupSyncAt = time.Time{}
+		b.mu.Unlock()
+		go b.syncCodeupNow(b.reloadConfig())
+		return
+	}
+	b.codeupSyncAt = time.Now().Add(delay)
+	b.codeupSyncTimer = time.AfterFunc(delay, func() {
 		b.syncCodeupNow(b.reloadConfig())
 	})
 	b.mu.Unlock()
-	b.log("⏱️ 已预约 5 分钟防抖后同步 koklam-plus develop 到 Codeup（期间有新合并将自动合并推送）")
+	modeLabel := "本机脚本直发 Beta"
+	if mode == "codeup" {
+		modeLabel = "同步 Codeup 走云效 Beta"
+	}
+	b.log(fmt.Sprintf("⏱️ 已预约 %d 分钟防抖后执行 %s（期间有新合并将自动合并触发）", debMin, modeLabel))
 }
 
 func (b *Bot) syncCodeupNow(cfg Config) (bool, string) {
@@ -388,11 +432,109 @@ func (b *Bot) syncCodeupNow(cfg Config) (bool, string) {
 	}
 	b.codeupSyncAt = time.Time{}
 	b.mu.Unlock()
+
+	mode := b.effectiveBetaMode(cfg)
+	if mode == "disabled" {
+		return false, "Beta 自动部署已关闭"
+	}
 	repo := "koklam-saas/koklam-plus"
 	repoDir := b.getLocalRepoDir(cfg, repo)
 	if repoDir == "" {
 		return false, "未配置 koklam-plus 本地仓库路径"
 	}
+
+	if mode == "local_script" {
+		scriptPath := b.effectiveBetaScript(cfg)
+		if _, err := os.Stat(scriptPath); err != nil {
+			msg := fmt.Sprintf("部署脚本不存在：%s", scriptPath)
+			b.log("⚠️ Beta 部署失败：" + msg)
+			notifyMac("⚠️ Beta 部署失败", "koklam-plus", msg, "Basso")
+			return false, msg
+		}
+
+		b.localCheckMu.Lock()
+		defer b.localCheckMu.Unlock()
+
+		startAt := time.Now()
+		taskKey := fmt.Sprintf("beta-deploy|%d", startAt.UnixMilli())
+		b.mu.Lock()
+		b.activeTasks[taskKey] = &ActiveTask{
+			ID:        taskKey,
+			WorkerID:  0,
+			Repo:      repo,
+			ShortRepo: "koklam-plus",
+			Number:    0,
+			Title:     "本机中枢构建并直发 Beta",
+			Stage:     "启动部署脚本...",
+			StartedTS: float64(startAt.UnixNano()) / 1e9,
+			Steps: []PipelineStep{
+				{Name: "本机部署 Beta", Status: "running", Detail: filepath.Base(scriptPath), At: nowISO()},
+			},
+		}
+		b.mu.Unlock()
+		defer func() {
+			b.mu.Lock()
+			delete(b.activeTasks, taskKey)
+			b.mu.Unlock()
+		}()
+
+		b.log(fmt.Sprintf("🚀 启动本机中枢直发 Beta：%s", scriptPath))
+		ctxD, cancelD := context.WithTimeout(context.Background(), 12*time.Minute)
+		defer cancelD()
+
+		cmd := exec.CommandContext(ctxD, "/bin/bash", scriptPath)
+		cmd.Env = append(os.Environ(), "KOKLAM_REPO_DIR="+repoDir)
+		var outBuf bytes.Buffer
+		err := b.runStreamingCmd(ctxD, repoDir, "", func(line string) {
+			outBuf.WriteString(line)
+			outBuf.WriteByte('\n')
+			t := strings.TrimSpace(line)
+			if t == "" {
+				return
+			}
+			b.mu.Lock()
+			if cur, ok := b.activeTasks[taskKey]; ok {
+				cur.Stage = truncate(t, 80)
+				cur.LiveLines = append(cur.LiveLines, truncate(t, 160))
+				if len(cur.LiveLines) > 30 {
+					cur.LiveLines = cur.LiveLines[len(cur.LiveLines)-30:]
+				}
+			}
+			b.mu.Unlock()
+		}, "/bin/bash", scriptPath)
+		_ = cmd
+		sec := int(time.Since(startAt).Seconds())
+		if err != nil {
+			tail := lastNonEmptyLines(outBuf.String(), 6)
+			msg := fmt.Sprintf("本机直发 Beta 失败（%ds）：%s", sec, truncate(tail, 200))
+			b.log("❌ " + msg)
+			b.appendEvent(TimelineEvent{
+				Kind:    "error",
+				Actor:   "Beta 部署",
+				Pill:    "koklam-plus",
+				Summary: msg,
+				Detail:  outBuf.String(),
+				Repo:    repo,
+			})
+			notifyMac("❌ Beta 部署失败", "koklam-plus", truncate(tail, 120), "Basso")
+			return false, msg
+		}
+
+		msg := fmt.Sprintf("本机中枢已构建并部署 Beta（%ds，已清理临时工作区与缓存）", sec)
+		b.log("🚀 " + msg)
+		b.appendEvent(TimelineEvent{
+			Kind:    "done",
+			Actor:   "Beta 部署",
+			Pill:    "koklam-plus",
+			Summary: msg,
+			Detail:  outBuf.String(),
+			Repo:    repo,
+		})
+		notifyMac("🚀 Beta 部署完成", "koklam-plus", fmt.Sprintf("本机中枢直发成功（耗时 %ds）", sec), "Glass")
+		return true, msg
+	}
+
+	// Fallback / explicit mode: push develop to Codeup for Yunxiao pipeline
 	gitBin := findBin("", "git", []string{"/opt/homebrew/bin/git", "/usr/bin/git"})
 
 	ctxF, cancelF := context.WithTimeout(context.Background(), 60*time.Second)

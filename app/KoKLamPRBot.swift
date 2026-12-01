@@ -3258,9 +3258,12 @@ struct MainStreamWindowView: View {
 
     private func activeTaskRow(_ t: ActiveTask) -> some View {
         let isExp = expandedIDs.contains("act-\(t.id)")
-        let isFix = t.id.hasPrefix("fix|") || t.stage.contains("修复")
-        let roleLabel = isFix ? "PR 修复" : "PR 评审"
-        let accent: Color = isFix ? .blue : .orange
+        let isDeploy = t.id.hasPrefix("beta-deploy|")
+        let isFix = !isDeploy && (t.id.hasPrefix("fix|") || t.stage.contains("修复"))
+        let statusTag = isDeploy ? "Deploying" : (isFix ? "Fixing" : "Started")
+        let roleLabel = isDeploy ? "Beta 部署" : (isFix ? "PR 修复" : "PR 评审")
+        let accent: Color = isDeploy ? .cyan : (isFix ? .blue : .orange)
+        let targetText = isDeploy ? "\(t.displayRepo) · \(t.title)" : "\(t.displayRepo)#\(t.number) · \(t.stage)"
         return VStack(alignment: .leading, spacing: 6) {
             Button {
                 toggleExpand("act-\(t.id)")
@@ -3269,15 +3272,15 @@ struct MainStreamWindowView: View {
                     ProgressView()
                         .controlSize(.mini)
                         .scaleEffect(0.75)
-                    Text(isFix ? "Fixing" : "Started")
-                        .font(.system(size: 12))
-                        .foregroundStyle(accent.opacity(0.9))
+                    Text(statusTag)
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(accent.opacity(0.95))
                     Text(roleLabel)
                         .font(.system(size: 12.5, weight: .semibold))
                         .foregroundStyle(.white.opacity(0.92))
-                    Text("\(t.displayRepo)#\(t.number) · \(t.stage)")
+                    Text(targetText)
                         .font(.system(size: 12.5))
-                        .foregroundStyle(.white.opacity(0.68))
+                        .foregroundStyle(.white.opacity(0.72))
                         .lineLimit(1)
                     Image(systemName: isExp ? "chevron.down" : "chevron.right")
                         .font(.system(size: 10, weight: .medium))
@@ -3285,34 +3288,41 @@ struct MainStreamWindowView: View {
                     Spacer()
                     Text(formatDuration(t.elapsed_sec))
                         .font(.system(size: 11, design: .monospaced))
-                        .foregroundStyle(.white.opacity(0.45))
+                        .foregroundStyle(.white.opacity(0.55))
                 }
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
 
-            // Always-visible compact progress strip (step pills + latest live line)
+            // Always-visible compact progress strip (step pills with spinner + latest live line)
             VStack(alignment: .leading, spacing: 6) {
                 if let steps = t.steps, !steps.isEmpty {
                     HStack(spacing: 6) {
                         ForEach(Array(steps.enumerated()), id: \.offset) { _, st in
                             HStack(spacing: 4) {
-                                Circle()
-                                    .fill(st.status == "done" ? Color.green : (st.status == "running" ? accent : Color.red))
-                                    .frame(width: 5.5, height: 5.5)
+                                if st.status == "running" {
+                                    ProgressView()
+                                        .controlSize(.mini)
+                                        .scaleEffect(0.55)
+                                        .frame(width: 10, height: 10)
+                                } else {
+                                    Circle()
+                                        .fill(st.status == "done" ? Color.green : (st.status == "pending" ? Color.white.opacity(0.22) : Color.red))
+                                        .frame(width: 5.5, height: 5.5)
+                                }
                                 Text(st.name)
                                     .font(.system(size: 10.5, weight: st.status == "running" ? .semibold : .regular))
-                                    .foregroundStyle(.white.opacity(st.status == "running" ? 0.92 : 0.62))
+                                    .foregroundStyle(.white.opacity(st.status == "running" ? 0.95 : (st.status == "pending" ? 0.38 : 0.68)))
                                 if st.status == "running" && !st.detail.isEmpty {
                                     Text("· \(st.detail)")
                                         .font(.system(size: 10.5))
-                                        .foregroundStyle(.white.opacity(0.5))
+                                        .foregroundStyle(accent.opacity(0.8))
                                         .lineLimit(1)
                                 }
                             }
                             .padding(.horizontal, 7)
                             .padding(.vertical, 3)
-                            .background(Color.white.opacity(st.status == "running" ? 0.09 : 0.04), in: Capsule())
+                            .background(Color.white.opacity(st.status == "running" ? 0.11 : 0.04), in: Capsule())
                         }
                     }
                 }
@@ -3626,17 +3636,25 @@ struct MainStreamWindowView: View {
 
     private var bottomComposer: some View {
         VStack(spacing: 8) {
-            // Orca-style live floating status pill when any Review / Fix task is running
+            // Orca-style live floating status pill when any Review / Fix / Deploy task is running
             if let active = store.activeTasks.first {
-                let isFix = active.id.hasPrefix("fix|") || active.stage.contains("修复")
+                let isDeploy = active.id.hasPrefix("beta-deploy|")
+                let isFix = !isDeploy && (active.id.hasPrefix("fix|") || active.stage.contains("修复"))
+                let pillText = isDeploy
+                    ? "正在部署 Beta · \(active.title) · \(active.stage)"
+                    : "\(isFix ? "续接 Agent 修复" : "正在评审") \(active.displayRepo)#\(active.number) · \(active.stage)"
                 HStack(spacing: 6) {
-                    Circle()
-                        .fill(isFix ? Color.yellow : Color.orange)
-                        .frame(width: 6.5, height: 6.5)
-                    Text("\(isFix ? "续接 Agent 修复" : "正在评审") \(active.displayRepo)#\(active.number) · \(active.stage)")
+                    ProgressView()
+                        .controlSize(.mini)
+                        .scaleEffect(0.6)
+                        .frame(width: 11, height: 11)
+                    Text(pillText)
                         .font(.system(size: 11.5, weight: .medium))
-                        .foregroundStyle(.white.opacity(0.82))
+                        .foregroundStyle(.white.opacity(0.86))
                         .lineLimit(1)
+                    Text(formatDuration(active.elapsed_sec))
+                        .font(.system(size: 10.5, design: .monospaced))
+                        .foregroundStyle(isDeploy ? Color.cyan : .white.opacity(0.55))
                     if store.activeTasks.count > 1 {
                         Text("+\(store.activeTasks.count - 1)")
                             .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
@@ -3645,8 +3663,8 @@ struct MainStreamWindowView: View {
                 }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 5)
-                .background(Color.white.opacity(0.07), in: Capsule())
-                .overlay(Capsule().strokeBorder(Color.white.opacity(0.11), lineWidth: 0.7))
+                .background((isDeploy ? Color.cyan.opacity(0.12) : Color.white.opacity(0.07)), in: Capsule())
+                .overlay(Capsule().strokeBorder(isDeploy ? Color.cyan.opacity(0.35) : Color.white.opacity(0.11), lineWidth: 0.7))
             }
 
             // Quick prompt chips + Beta sync countdown + today token usage

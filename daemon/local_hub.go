@@ -456,6 +456,20 @@ func (b *Bot) syncCodeupNow(cfg Config) (bool, string) {
 		defer b.localCheckMu.Unlock()
 
 		startAt := time.Now()
+		gitBin := findBin("", "git", []string{"/opt/homebrew/bin/git", "/usr/bin/git"})
+		ctxPre, cancelPre := context.WithTimeout(context.Background(), 30*time.Second)
+		_, _, _ = runCmd(ctxPre, repoDir, "", gitBin, "fetch", "origin", "develop", "--quiet")
+		logOut, _, _ := runCmd(ctxPre, repoDir, "", gitBin, "log", "-1", "--format=%h %s", "origin/develop")
+		cancelPre()
+		commitSummary := strings.TrimSpace(logOut)
+		if commitSummary == "" {
+			commitSummary = "origin/develop"
+		}
+		commitSha8 := ""
+		if parts := strings.SplitN(commitSummary, " ", 2); len(parts) > 0 {
+			commitSha8 = parts[0]
+		}
+
 		taskKey := fmt.Sprintf("beta-deploy|%d", startAt.UnixMilli())
 		b.mu.Lock()
 		b.activeTasks[taskKey] = &ActiveTask{
@@ -464,11 +478,14 @@ func (b *Bot) syncCodeupNow(cfg Config) (bool, string) {
 			Repo:      repo,
 			ShortRepo: "koklam-plus",
 			Number:    0,
-			Title:     "本机中枢构建并直发 Beta",
-			Stage:     "启动部署脚本...",
+			Title:     truncate(commitSummary, 64),
+			Stage:     "[1/4] 拉取最新 origin/develop...",
 			StartedTS: float64(startAt.UnixNano()) / 1e9,
 			Steps: []PipelineStep{
-				{Name: "本机部署 Beta", Status: "running", Detail: filepath.Base(scriptPath), At: nowISO()},
+				{Name: "拉取代码", Status: "running", Detail: commitSha8, At: nowISO()},
+				{Name: "Maven 打包", Status: "pending", Detail: "", At: ""},
+				{Name: "上传产物", Status: "pending", Detail: "", At: ""},
+				{Name: "构镜像重启", Status: "pending", Detail: "", At: ""},
 			},
 		}
 		b.mu.Unlock()
@@ -478,12 +495,27 @@ func (b *Bot) syncCodeupNow(cfg Config) (bool, string) {
 			b.mu.Unlock()
 		}()
 
-		b.log(fmt.Sprintf("🚀 启动本机中枢直发 Beta：%s", scriptPath))
+		advanceStep := func(idx int, detail string) {
+			b.mu.Lock()
+			defer b.mu.Unlock()
+			cur, ok := b.activeTasks[taskKey]
+			if !ok || idx < 0 || idx >= len(cur.Steps) {
+				return
+			}
+			for i := 0; i < idx; i++ {
+				if cur.Steps[i].Status != "done" {
+					cur.Steps[i].Status = "done"
+				}
+			}
+			cur.Steps[idx].Status = "running"
+			cur.Steps[idx].Detail = detail
+			cur.Steps[idx].At = nowISO()
+		}
+
+		b.log(fmt.Sprintf("🚀 启动本机中枢直发 Beta（%s）：%s", commitSummary, scriptPath))
 		ctxD, cancelD := context.WithTimeout(context.Background(), 12*time.Minute)
 		defer cancelD()
 
-		cmd := exec.CommandContext(ctxD, "/bin/bash", scriptPath)
-		cmd.Env = append(os.Environ(), "KOKLAM_REPO_DIR="+repoDir)
 		var outBuf bytes.Buffer
 		err := b.runStreamingCmd(ctxD, repoDir, "", func(line string) {
 			outBuf.WriteString(line)
@@ -491,6 +523,16 @@ func (b *Bot) syncCodeupNow(cfg Config) (bool, string) {
 			t := strings.TrimSpace(line)
 			if t == "" {
 				return
+			}
+			switch {
+			case strings.Contains(t, "[1/4]"):
+				advanceStep(0, commitSha8)
+			case strings.Contains(t, "[2/4]"):
+				advanceStep(1, "ruoyi-admin")
+			case strings.Contains(t, "[3/4]"):
+				advanceStep(2, "rsync")
+			case strings.Contains(t, "[4/4]"):
+				advanceStep(3, "docker")
 			}
 			b.mu.Lock()
 			if cur, ok := b.activeTasks[taskKey]; ok {
@@ -501,36 +543,35 @@ func (b *Bot) syncCodeupNow(cfg Config) (bool, string) {
 				}
 			}
 			b.mu.Unlock()
-		}, "/bin/bash", scriptPath)
-		_ = cmd
+		}, "/usr/bin/env", "KOKLAM_REPO_DIR="+repoDir, "/bin/bash", scriptPath)
 		sec := int(time.Since(startAt).Seconds())
 		if err != nil {
 			tail := lastNonEmptyLines(outBuf.String(), 6)
-			msg := fmt.Sprintf("本机直发 Beta 失败（%ds）：%s", sec, truncate(tail, 200))
+			msg := fmt.Sprintf("本机直发 Beta 失败（%s · %ds）：%s", commitSha8, sec, truncate(tail, 180))
 			b.log("❌ " + msg)
 			b.appendEvent(TimelineEvent{
 				Kind:    "error",
 				Actor:   "Beta 部署",
-				Pill:    "koklam-plus",
+				Pill:    "koklam-plus@" + commitSha8,
 				Summary: msg,
 				Detail:  outBuf.String(),
 				Repo:    repo,
 			})
-			notifyMac("❌ Beta 部署失败", "koklam-plus", truncate(tail, 120), "Basso")
+			notifyMac("❌ Beta 部署失败", "koklam-plus @ "+commitSha8, truncate(tail, 120), "Basso")
 			return false, msg
 		}
 
-		msg := fmt.Sprintf("本机中枢已构建并部署 Beta（%ds，已清理临时工作区与缓存）", sec)
+		msg := fmt.Sprintf("本机中枢已构建并部署 Beta（%s · 耗时 %ds，已清理临时工作区与缓存）", commitSummary, sec)
 		b.log("🚀 " + msg)
 		b.appendEvent(TimelineEvent{
 			Kind:    "done",
 			Actor:   "Beta 部署",
-			Pill:    "koklam-plus",
+			Pill:    "koklam-plus@" + commitSha8,
 			Summary: msg,
 			Detail:  outBuf.String(),
 			Repo:    repo,
 		})
-		notifyMac("🚀 Beta 部署完成", "koklam-plus", fmt.Sprintf("本机中枢直发成功（耗时 %ds）", sec), "Glass")
+		notifyMac("🚀 Beta 部署完成", "koklam-plus @ "+commitSha8, fmt.Sprintf("本机直发成功（耗时 %ds）", sec), "Glass")
 		return true, msg
 	}
 

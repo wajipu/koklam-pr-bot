@@ -24,6 +24,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -2078,6 +2079,8 @@ func (b *Bot) runStreamingCmd(ctx context.Context, cwd, stdinText string, append
 	if stdinText != "" {
 		cmd.Stdin = strings.NewReader(stdinText)
 	}
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+
 	pr, pw := io.Pipe()
 	cmd.Stdout = pw
 	cmd.Stderr = pw
@@ -2088,20 +2091,38 @@ func (b *Bot) runStreamingCmd(ctx context.Context, cwd, stdinText string, append
 		return err
 	}
 
+	// Ensure the entire process group is terminated if ctx expires
+	killDone := make(chan struct{})
+	go func(pid int) {
+		select {
+		case <-ctx.Done():
+			_ = syscall.Kill(-pid, syscall.SIGKILL)
+		case <-killDone:
+		}
+	}(cmd.Process.Pid)
+
+	// Use bufio.Reader instead of bufio.Scanner so arbitrarily long JSON lines (>512KB) never hit ErrTooLong and deadlock io.Pipe
 	doneRead := make(chan struct{})
 	go func() {
 		defer close(doneRead)
-		sc := bufio.NewScanner(pr)
-		sc.Buffer(make([]byte, 0, 64*1024), 512*1024)
-		for sc.Scan() {
-			appendLive(sc.Text())
+		defer pr.Close()
+		rd := bufio.NewReaderSize(pr, 64*1024)
+		for {
+			line, rErr := rd.ReadString('\n')
+			if len(line) > 0 {
+				appendLive(strings.TrimRight(line, "\r\n"))
+			}
+			if rErr != nil {
+				return
+			}
 		}
 	}()
 
 	err := cmd.Wait()
+	close(killDone)
+	_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 	_ = pw.Close()
 	<-doneRead
-	_ = pr.Close()
 	return err
 }
 

@@ -2533,7 +2533,13 @@ func (b *Bot) executeReview(workerID int, job reviewJob) {
 			}
 			diffText = localDiff
 		}
-		finishStep("done", fmt.Sprintf("%d 字符", len(diffText)))
+		var skippedGen []string
+		diffText, skippedGen = filterGeneratedDiff(diffText)
+		if len(skippedGen) > 0 {
+			finishStep("done", fmt.Sprintf("%d 字符（已排除 %d 个生成/锁文件）", len(diffText), len(skippedGen)))
+		} else {
+			finishStep("done", fmt.Sprintf("%d 字符", len(diffText)))
+		}
 
 		maxDiff := intDefault(cfg.MaxDiffChars, 60000)
 		diffText = strings.ToValidUTF8(diffText, "")

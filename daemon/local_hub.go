@@ -338,6 +338,104 @@ func lastNonEmptyLines(s string, maxLines int) string {
 	return strings.Join(kept, " | ")
 }
 
+func isGeneratedOrLockFile(path string) bool {
+	p := strings.ToLower(strings.TrimSpace(path))
+	if p == "" {
+		return false
+	}
+	base := filepath.Base(p)
+	for _, exact := range []string{
+		"package-lock.json",
+		"pnpm-lock.yaml",
+		"yarn.lock",
+		"podfile.lock",
+		"pubspec.lock",
+		"go.sum",
+		"cargo.lock",
+		"composer.lock",
+	} {
+		if base == exact {
+			return true
+		}
+	}
+	for _, suf := range []string{
+		".freezed.dart",
+		".g.dart",
+		".gr.dart",
+		".mocks.dart",
+		".pb.go",
+		"_gen.go",
+		".lock",
+		".pbxproj",
+		".min.js",
+		".min.css",
+		".js.map",
+		".css.map",
+		".svg",
+		".snap",
+	} {
+		if strings.HasSuffix(p, suf) {
+			return true
+		}
+	}
+	if strings.Contains(p, "/generated/") || strings.HasPrefix(p, "generated/") {
+		return true
+	}
+	return false
+}
+
+// filterGeneratedDiff strips auto-generated and lockfile diff sections from any PR diff
+// so they never waste review tokens or crowd out handwritten code before truncation.
+func filterGeneratedDiff(diffText string) (string, []string) {
+	if !strings.Contains(diffText, "diff --git ") {
+		return diffText, nil
+	}
+	lines := strings.Split(diffText, "\n")
+	var kept []string
+	var skipped []string
+	skipCurrent := false
+	seenSkipped := map[string]bool{}
+
+	for _, line := range lines {
+		if strings.HasPrefix(line, "diff --git ") {
+			// Format: diff --git a/path b/path
+			path := ""
+			if idx := strings.LastIndex(line, " b/"); idx >= 0 {
+				path = strings.TrimSpace(line[idx+3:])
+			}
+			if isGeneratedOrLockFile(path) {
+				skipCurrent = true
+				if !seenSkipped[path] {
+					seenSkipped[path] = true
+					skipped = append(skipped, path)
+				}
+				continue
+			}
+			skipCurrent = false
+		}
+		if !skipCurrent {
+			kept = append(kept, line)
+		}
+	}
+
+	if len(skipped) == 0 {
+		return diffText, nil
+	}
+	preview := skipped
+	more := ""
+	if len(preview) > 12 {
+		more = fmt.Sprintf(" 等共 %d 个文件", len(skipped))
+		preview = preview[:12]
+	}
+	header := fmt.Sprintf("# [已自动排除 %d 个生成/锁文件，节省审查额度：%s%s]\n\n",
+		len(skipped), strings.Join(preview, ", "), more)
+	body := strings.TrimSpace(strings.Join(kept, "\n"))
+	if body == "" {
+		return header + "# (本 PR 仅包含上述生成/锁文件变更)\n", skipped
+	}
+	return header + body + "\n", skipped
+}
+
 // fetchLocalPRDiff falls back to local git diff when GitHub API returns HTTP 406 (>20,000 lines),
 // automatically excluding generated/lock files while prepending the full --stat overview.
 func (b *Bot) fetchLocalPRDiff(cfg Config, repo string, pr GHPR) (string, error) {

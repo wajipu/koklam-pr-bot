@@ -395,8 +395,9 @@ type State struct {
 	DailyUsage        map[string]TokenUsage     `json:"daily_usage"`
 	PendingDecisions  []DecisionItem            `json:"pending_decisions"`
 	ResolvedDecisions []ResolvedDecision        `json:"resolved_decisions"`
-	ChatMessages      []ChatMessage             `json:"chat_messages"`
-	TimelineEvents    []TimelineEvent           `json:"timeline_events"`
+	ChatMessages        []ChatMessage             `json:"chat_messages"`
+	TimelineEvents      []TimelineEvent           `json:"timeline_events"`
+	PendingBetaDeployAt string                    `json:"pending_beta_deploy_at,omitempty"`
 }
 
 // MARK: - GitHub PR JSON
@@ -1288,6 +1289,27 @@ func (b *Bot) addDecision(repo string, pr GHPR, reason, question, contextBody st
 	notifyMac("🙋 需要你拍板", fmt.Sprintf("%s#%d (%s)", short, pr.Number, sha8), item.Question, "Ping")
 }
 
+func (b *Bot) clearDecisionsForPR(repo string, number int) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if len(b.state.PendingDecisions) == 0 {
+		return
+	}
+	kept := make([]DecisionItem, 0, len(b.state.PendingDecisions))
+	removed := 0
+	for _, old := range b.state.PendingDecisions {
+		if strings.EqualFold(old.Repo, repo) && old.Number == number {
+			removed++
+			continue
+		}
+		kept = append(kept, old)
+	}
+	if removed > 0 {
+		b.state.PendingDecisions = kept
+		writeJSONAtomic(b.statePath, b.state)
+	}
+}
+
 func (b *Bot) recordResolvedDecision(dec *DecisionItem, action, replyText, resultNote string) {
 	if dec == nil {
 		return
@@ -1591,9 +1613,9 @@ func (b *Bot) scanOnce() int {
 			}
 
 			// Auto-merge PRs that ALREADY passed review at current SHA (e.g. converted from Draft->Ready,
-			// or user just posted BETA_DBX_MIGRATION_VERIFIED confirmation comment without pushing a new commit)
+			// edited PR description to add migration marker, or posted BETA_DBX_MIGRATION_VERIFIED comment)
 			if pendingMergeSha == "" && boolDefault(cfg.AutoMerge, true) && sha8 != "" && !pr.IsDraft && !noMergeRe.MatchString(pr.Body+"\n"+pr.Title) {
-				gateKey := fmt.Sprintf("%s|c:%d", sha8, len(pr.Comments))
+				gateKey := fmt.Sprintf("%s|c:%d|b:%d", sha8, len(pr.Comments), len(pr.Body))
 				b.mu.Lock()
 				if b.lastAutoMergeTry == nil {
 					b.lastAutoMergeTry = map[string]string{}
@@ -1607,20 +1629,34 @@ func (b *Bot) scanOnce() int {
 					}
 				}
 				hasPassedAtSha := false
+				foundInHistory := false
 				for _, h := range b.history {
 					if strings.EqualFold(h.Repo, repo) && h.Number == pr.Number && strings.EqualFold(h.Sha8, sha8) && h.OK {
+						foundInHistory = true
 						if h.Verdict == "PASS" && !h.Merged {
 							hasPassedAtSha = true
 						}
 						break
 					}
 				}
-				if hasPassedAtSha && !alreadyTried && !isRunning {
-					b.lastAutoMergeTry[prKey] = gateKey
-				}
 				b.mu.Unlock()
+				// Fallback for older Draft PRs evicted from history: inspect latest koklam-pr-bot GitHub comment for this SHA
+				if !foundInHistory && !alreadyTried && !isRunning {
+					for i := len(pr.Comments) - 1; i >= 0; i-- {
+						c := pr.Comments[i]
+						if strings.EqualFold(c.Author.Login, "koklam-pr-bot") || strings.Contains(c.Body, "<!-- codex-cli-review-") {
+							if strings.Contains(c.Body, sha8) && classifyVerdict(c.Body) == "PASS" {
+								hasPassedAtSha = true
+							}
+							break
+						}
+					}
+				}
 				if hasPassedAtSha && !alreadyTried && !isRunning {
-					b.log(fmt.Sprintf("⚡ 检测到 %s#%d (%s) 已过审且变为正式/有新确认评论，自动进入本机门禁与合并流程...", short, pr.Number, sha8))
+					b.mu.Lock()
+					b.lastAutoMergeTry[prKey] = gateKey
+					b.mu.Unlock()
+					b.log(fmt.Sprintf("⚡ 检测到 %s#%d (%s) 已过审且变为正式/有新确认或正文更新，自动进入本机门禁与合并流程...", short, pr.Number, sha8))
 					go b.tryMergeAlreadyPassedPR(cfg, gh, repo, pr, sha8)
 				}
 			}
@@ -1953,8 +1989,8 @@ func (b *Bot) triggerManualFix(repo string, number int, reviewBody, agent, sessi
 			Body:          msg + "\n\n---\n" + fullFeedback,
 		}
 		b.history = append([]HistoryItem{rec}, b.history...)
-		if len(b.history) > 50 {
-			b.history = b.history[:50]
+		if len(b.history) > 200 {
+			b.history = b.history[:200]
 		}
 		writeJSONAtomic(b.historyPath, b.history)
 		b.mu.Unlock()
@@ -2729,6 +2765,9 @@ func (b *Bot) executeReview(workerID int, job reviewJob) {
 		b.log(fmt.Sprintf("[Worker #%d] 审查完成 %s#%d -> %s", workerID, short, pr.Number, verdict))
 
 		prAll := pr.Body + "\n" + pr.Title
+		if verdict == "PASS" {
+			b.clearDecisionsForPR(repo, pr.Number)
+		}
 		if verdict == "PASS" && boolDefault(cfg.AutoMerge, true) && !pr.IsDraft && !noMergeRe.MatchString(prAll) {
 			startStep("本机门禁与编译", "执行本机迁移硬门禁与隔离编译检查...")
 			if okGate, gateMsg := b.runPreMergeGates(cfg, gh, repo, pr, func(msg string) {
@@ -3070,8 +3109,8 @@ func (b *Bot) snapshot() Snapshot {
 	}
 
 	histLimit := len(b.history)
-	if histLimit > 30 {
-		histLimit = 30
+	if histLimit > 80 {
+		histLimit = 80
 	}
 	histCopy := make([]HistoryItem, histLimit)
 	copy(histCopy, b.history[:histLimit])
@@ -3195,6 +3234,7 @@ func main() {
 
 	go bot.pollerLoop()
 	go bot.startBetaSentinel()
+	bot.restorePendingBetaDeploy()
 	for i := 1; i <= conc; i++ {
 		go bot.workerLoop(i)
 	}

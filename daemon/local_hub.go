@@ -584,6 +584,7 @@ func (b *Bot) tryMergeAlreadyPassedPR(cfg Config, gh, repo string, pr GHPR, sha8
 	writeJSONAtomic(b.historyPath, b.history)
 	b.mu.Unlock()
 
+	b.clearDecisionsForPR(repo, pr.Number)
 	go b.cleanupMergedWorktrees(cfg, repo, pr.HeadRefName)
 	go b.fetchLocalBaseBranch(cfg, repo, pr.BaseRefName)
 	b.scheduleCodeupSync(cfg, repo, pr.BaseRefName)
@@ -668,11 +669,16 @@ func (b *Bot) scheduleCodeupSync(cfg Config, repo, baseBranch string) {
 	}
 	if delay <= 0 {
 		b.codeupSyncAt = time.Time{}
+		b.state.PendingBetaDeployAt = ""
+		writeJSONAtomic(b.statePath, b.state)
 		b.mu.Unlock()
 		go b.syncCodeupNow(b.reloadConfig())
 		return
 	}
-	b.codeupSyncAt = time.Now().Add(delay)
+	targetAt := time.Now().Add(delay)
+	b.codeupSyncAt = targetAt
+	b.state.PendingBetaDeployAt = targetAt.Format(time.RFC3339)
+	writeJSONAtomic(b.statePath, b.state)
 	b.codeupSyncTimer = time.AfterFunc(delay, func() {
 		b.syncCodeupNow(b.reloadConfig())
 	})
@@ -684,6 +690,35 @@ func (b *Bot) scheduleCodeupSync(cfg Config, repo, baseBranch string) {
 	b.log(fmt.Sprintf("⏱️ 已预约 %d 分钟防抖后执行 %s（期间有新合并将自动合并触发）", debMin, modeLabel))
 }
 
+// restorePendingBetaDeploy resumes any persisted Beta deploy debounce countdown across daemon restarts.
+func (b *Bot) restorePendingBetaDeploy() {
+	b.mu.Lock()
+	raw := strings.TrimSpace(b.state.PendingBetaDeployAt)
+	b.mu.Unlock()
+	if raw == "" {
+		return
+	}
+	targetAt, err := time.Parse(time.RFC3339, raw)
+	if err != nil {
+		b.mu.Lock()
+		b.state.PendingBetaDeployAt = ""
+		writeJSONAtomic(b.statePath, b.state)
+		b.mu.Unlock()
+		return
+	}
+	rem := time.Until(targetAt)
+	if rem < 10*time.Second {
+		rem = 10 * time.Second
+	}
+	b.mu.Lock()
+	b.codeupSyncAt = time.Now().Add(rem)
+	b.codeupSyncTimer = time.AfterFunc(rem, func() {
+		b.syncCodeupNow(b.reloadConfig())
+	})
+	b.mu.Unlock()
+	b.log(fmt.Sprintf("⏱️ 重启恢复未完成的 Beta 自动部署预约（剩余 %ds）", int(rem.Seconds())))
+}
+
 func (b *Bot) syncCodeupNow(cfg Config) (bool, string) {
 	b.mu.Lock()
 	if b.codeupSyncTimer != nil {
@@ -691,6 +726,10 @@ func (b *Bot) syncCodeupNow(cfg Config) (bool, string) {
 		b.codeupSyncTimer = nil
 	}
 	b.codeupSyncAt = time.Time{}
+	if b.state.PendingBetaDeployAt != "" {
+		b.state.PendingBetaDeployAt = ""
+		writeJSONAtomic(b.statePath, b.state)
+	}
 	b.mu.Unlock()
 
 	mode := b.effectiveBetaMode(cfg)

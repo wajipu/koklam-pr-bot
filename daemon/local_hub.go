@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -494,6 +495,107 @@ func (b *Bot) fetchLocalPRDiff(cfg Config, repo string, pr GHPR) (string, error)
 	}
 	sb.WriteString(diffOut)
 	return sb.String(), nil
+}
+
+// tryMergeAlreadyPassedPR runs pre-merge hard gates + local CI and merges a PR that already PASSED review
+// (e.g. after switching from Draft->Ready or after posting BETA_DBX_MIGRATION_VERIFIED comment).
+func (b *Bot) tryMergeAlreadyPassedPR(cfg Config, gh, repo string, pr GHPR, sha8 string) {
+	short := shortRepoName(repo)
+	startAt := time.Now()
+	taskKey := fmt.Sprintf("automerge|%s#%d:%s", repo, pr.Number, sha8)
+
+	b.mu.Lock()
+	if _, exists := b.activeTasks[taskKey]; exists {
+		b.mu.Unlock()
+		return
+	}
+	b.activeTasks[taskKey] = &ActiveTask{
+		ID:        taskKey,
+		WorkerID:  0,
+		Repo:      repo,
+		ShortRepo: short,
+		Number:    pr.Number,
+		Title:     pr.Title,
+		Stage:     "执行本机迁移硬门禁与编译检查...",
+		StartedTS: float64(startAt.UnixNano()) / 1e9,
+		Steps: []PipelineStep{
+			{Name: "本机门禁与编译", Status: "running", Detail: sha8, At: nowISO()},
+			{Name: "自动合并", Status: "pending", Detail: "", At: ""},
+		},
+	}
+	b.mu.Unlock()
+	defer func() {
+		b.mu.Lock()
+		delete(b.activeTasks, taskKey)
+		b.mu.Unlock()
+	}()
+
+	okGate, gateMsg := b.runPreMergeGates(cfg, gh, repo, pr, func(msg string) {
+		b.mu.Lock()
+		if cur, ok := b.activeTasks[taskKey]; ok {
+			cur.Stage = msg
+			cur.LiveLines = append(cur.LiveLines, msg)
+			if len(cur.LiveLines) > 20 {
+				cur.LiveLines = cur.LiveLines[len(cur.LiveLines)-20:]
+			}
+		}
+		b.mu.Unlock()
+	})
+	if !okGate {
+		b.log(fmt.Sprintf("🛑 %s#%d 本机门禁未通过，暂不合并：%s", short, pr.Number, gateMsg))
+		return
+	}
+
+	b.mu.Lock()
+	if cur, ok := b.activeTasks[taskKey]; ok && len(cur.Steps) >= 2 {
+		cur.Steps[0].Status = "done"
+		cur.Steps[0].Detail = gateMsg
+		cur.Steps[1].Status = "running"
+		cur.Stage = "正在自动合并 PR..."
+	}
+	b.mu.Unlock()
+
+	flag := "--squash"
+	label := "squash"
+	if noSquashRe.MatchString(pr.Body + "\n" + pr.Title) {
+		flag = "--merge"
+		label = "merge"
+	}
+	ctxM, cancelM := context.WithTimeout(context.Background(), 60*time.Second)
+	_, stderr, errM := runCmd(ctxM, "", "", gh, "pr", "merge", strconv.Itoa(pr.Number), "--repo", repo, flag, "--delete-branch")
+	cancelM()
+	if errM != nil {
+		msg := "自动合并失败: " + truncate(strings.TrimSpace(stderr), 140)
+		b.log(fmt.Sprintf("⚠️ %s#%d %s", short, pr.Number, msg))
+		notifyMac("⚠️ 自动合并失败", fmt.Sprintf("%s#%d", short, pr.Number), msg, "Basso")
+		return
+	}
+
+	b.log(fmt.Sprintf("🎉 %s#%d (%s) 已通过本机门禁并自动合并（%s）", short, pr.Number, sha8, label))
+	b.mu.Lock()
+	for i := range b.history {
+		if strings.EqualFold(b.history[i].Repo, repo) && b.history[i].Number == pr.Number && strings.EqualFold(b.history[i].Sha8, sha8) {
+			b.history[i].Merged = true
+			b.history[i].Outcome = "merged"
+			b.history[i].MergeNote = fmt.Sprintf("已自动合并（%s）", label)
+			break
+		}
+	}
+	writeJSONAtomic(b.historyPath, b.history)
+	b.mu.Unlock()
+
+	go b.cleanupMergedWorktrees(cfg, repo, pr.HeadRefName)
+	go b.fetchLocalBaseBranch(cfg, repo, pr.BaseRefName)
+	b.scheduleCodeupSync(cfg, repo, pr.BaseRefName)
+	b.appendEvent(TimelineEvent{
+		Kind:    "done",
+		Actor:   "自动合并",
+		Pill:    fmt.Sprintf("%s#%d", short, pr.Number),
+		Summary: fmt.Sprintf("%s#%d 转正式/确认后已通过本机门禁并自动合并（%s）", short, pr.Number, label),
+		Repo:    repo,
+		Number:  pr.Number,
+		URL:     pr.URL,
+	})
 }
 
 // runPreMergeGates runs synchronous migration hard gate + local CI check right before merging.

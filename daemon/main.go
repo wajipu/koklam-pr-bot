@@ -570,10 +570,11 @@ type Bot struct {
 	nextScanTime  time.Time
 	enqueuedKeys    map[string]bool
 	appTokens       map[string]cachedInstallToken
-	localCheckMu    sync.Mutex
-	codeupSyncTimer *time.Timer
-	codeupSyncAt    time.Time
-	betaHealth      *BetaHealthSnapshot
+	localCheckMu     sync.Mutex
+	codeupSyncTimer  *time.Timer
+	codeupSyncAt     time.Time
+	betaHealth       *BetaHealthSnapshot
+	lastAutoMergeTry map[string]string
 
 	wakeScan chan struct{}
 	jobCh    chan reviewJob
@@ -1586,6 +1587,41 @@ func (b *Bot) scanOnce() int {
 						b.mu.Unlock()
 						b.log(fmt.Sprintf("🛑 %s#%d %s，已取消自动补合并", short, pr.Number, ciDetail))
 					}
+				}
+			}
+
+			// Auto-merge PRs that ALREADY passed review at current SHA (e.g. converted from Draft->Ready,
+			// or user just posted BETA_DBX_MIGRATION_VERIFIED confirmation comment without pushing a new commit)
+			if pendingMergeSha == "" && boolDefault(cfg.AutoMerge, true) && sha8 != "" && !pr.IsDraft && !noMergeRe.MatchString(pr.Body+"\n"+pr.Title) {
+				gateKey := fmt.Sprintf("%s|c:%d", sha8, len(pr.Comments))
+				b.mu.Lock()
+				if b.lastAutoMergeTry == nil {
+					b.lastAutoMergeTry = map[string]string{}
+				}
+				alreadyTried := b.lastAutoMergeTry[prKey] == gateKey
+				isRunning := false
+				for _, act := range b.activeTasks {
+					if strings.EqualFold(act.Repo, repo) && act.Number == pr.Number {
+						isRunning = true
+						break
+					}
+				}
+				hasPassedAtSha := false
+				for _, h := range b.history {
+					if strings.EqualFold(h.Repo, repo) && h.Number == pr.Number && strings.EqualFold(h.Sha8, sha8) && h.OK {
+						if h.Verdict == "PASS" && !h.Merged {
+							hasPassedAtSha = true
+						}
+						break
+					}
+				}
+				if hasPassedAtSha && !alreadyTried && !isRunning {
+					b.lastAutoMergeTry[prKey] = gateKey
+				}
+				b.mu.Unlock()
+				if hasPassedAtSha && !alreadyTried && !isRunning {
+					b.log(fmt.Sprintf("⚡ 检测到 %s#%d (%s) 已过审且变为正式/有新确认评论，自动进入本机门禁与合并流程...", short, pr.Number, sha8))
+					go b.tryMergeAlreadyPassedPR(cfg, gh, repo, pr, sha8)
 				}
 			}
 

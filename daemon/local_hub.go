@@ -338,6 +338,66 @@ func lastNonEmptyLines(s string, maxLines int) string {
 	return strings.Join(kept, " | ")
 }
 
+// fetchLocalPRDiff falls back to local git diff when GitHub API returns HTTP 406 (>20,000 lines),
+// automatically excluding generated/lock files while prepending the full --stat overview.
+func (b *Bot) fetchLocalPRDiff(cfg Config, repo string, pr GHPR) (string, error) {
+	repoDir := b.getLocalRepoDir(cfg, repo)
+	if repoDir == "" {
+		return "", fmt.Errorf("未配置本地仓库路径，无法本地回退拉取 Diff")
+	}
+	gitBin := findBin("", "git", []string{"/opt/homebrew/bin/git", "/usr/bin/git"})
+	baseRef := strings.TrimSpace(pr.BaseRefName)
+	if baseRef == "" {
+		baseRef = "develop"
+	}
+
+	ctxF, cancelF := context.WithTimeout(context.Background(), 90*time.Second)
+	_, errOut, err := runCmd(ctxF, repoDir, "", gitBin, "fetch", "origin", baseRef, fmt.Sprintf("pull/%d/head", pr.Number), "--quiet")
+	cancelF()
+	if err != nil {
+		return "", fmt.Errorf("本地 git fetch 失败: %s", truncate(strings.TrimSpace(errOut), 140))
+	}
+
+	diffRange := "origin/" + baseRef + "...FETCH_HEAD"
+	ctxS, cancelS := context.WithTimeout(context.Background(), 30*time.Second)
+	statOut, _, _ := runCmd(ctxS, repoDir, "", gitBin, "diff", "--stat", diffRange)
+	cancelS()
+
+	args := []string{
+		"diff", diffRange, "--", ".",
+		":(exclude)*.freezed.dart",
+		":(exclude)*.g.dart",
+		":(exclude)*.gr.dart",
+		":(exclude)*.lock",
+		":(exclude)package-lock.json",
+		":(exclude)pnpm-lock.yaml",
+		":(exclude)yarn.lock",
+		":(exclude)Podfile.lock",
+		":(exclude)*.pbxproj",
+		":(exclude)*.min.js",
+		":(exclude)*.map",
+		":(exclude)*.svg",
+	}
+	ctxD, cancelD := context.WithTimeout(context.Background(), 60*time.Second)
+	diffOut, diffErrOut, diffErr := runCmd(ctxD, repoDir, "", gitBin, args...)
+	cancelD()
+	if diffErr != nil {
+		return "", fmt.Errorf("本地 git diff 失败: %s", truncate(strings.TrimSpace(diffErrOut), 140))
+	}
+
+	var sb strings.Builder
+	sb.WriteString("# [本地 git diff 回退：原 PR Diff 超过 GitHub API 20,000 行上限，已自动过滤 *.freezed.dart/*.g.dart/*.gr.dart/lock 等生成文件]\n")
+	if strings.TrimSpace(statOut) != "" {
+		sb.WriteString("# Full diff --stat:\n")
+		for _, line := range strings.Split(strings.TrimSpace(statOut), "\n") {
+			sb.WriteString("# " + line + "\n")
+		}
+		sb.WriteString("\n")
+	}
+	sb.WriteString(diffOut)
+	return sb.String(), nil
+}
+
 // runPreMergeGates runs synchronous migration hard gate + local CI check right before merging.
 func (b *Bot) runPreMergeGates(cfg Config, gh, repo string, pr GHPR, onProgress ...func(string)) (bool, string) {
 	var cb func(string)

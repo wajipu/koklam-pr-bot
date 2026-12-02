@@ -2524,9 +2524,14 @@ func (b *Bot) executeReview(workerID int, job reviewJob) {
 		diffText, stderr, err := runCmd(ctxDiff, "", "", gh, "pr", "diff", strconv.Itoa(pr.Number), "--repo", repo)
 		cancelDiff()
 		if err != nil {
-			errorMsg = "gh pr diff 失败: " + truncate(strings.TrimSpace(stderr), 180)
-			finishStep("failed", errorMsg)
-			return
+			b.log(fmt.Sprintf("[Worker #%d] ⚠️ %s#%d gh pr diff 失败，尝试本机 git diff 回退（自动排除生成文件）...", workerID, short, pr.Number))
+			localDiff, localErr := b.fetchLocalPRDiff(cfg, repo, pr)
+			if localErr != nil {
+				errorMsg = "gh pr diff 失败: " + truncate(strings.TrimSpace(stderr), 140) + "；本机回退也失败: " + localErr.Error()
+				finishStep("failed", errorMsg)
+				return
+			}
+			diffText = localDiff
 		}
 		finishStep("done", fmt.Sprintf("%d 字符", len(diffText)))
 

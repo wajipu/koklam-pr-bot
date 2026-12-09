@@ -744,10 +744,20 @@ func (b *Bot) loadHistory() {
 
 // MARK: - GitHub App [Bot] Auth & Live Comment Create/Edit (stdlib RS256 JWT)
 
-func signGitHubAppJWT(appID, keyPath string) (string, error) {
-	raw, err := os.ReadFile(expandHome(keyPath))
-	if err != nil {
-		return "", err
+func signGitHubAppJWT(appID, keyPathOrPEM string) (string, error) {
+	trimmed := strings.TrimSpace(keyPathOrPEM)
+	var raw []byte
+	if strings.Contains(trimmed, "BEGIN") && strings.Contains(trimmed, "PRIVATE KEY") {
+		raw = []byte(strings.ReplaceAll(trimmed, `\n`, "\n"))
+	} else {
+		var err error
+		raw, err = os.ReadFile(expandHome(trimmed))
+		if err != nil {
+			if len(trimmed) > 256 || strings.Contains(trimmed, "BEGIN") || strings.Contains(trimmed, "\n") {
+				return "", fmt.Errorf("failed to read private key (invalid path or malformed PEM)")
+			}
+			return "", err
+		}
 	}
 	block, _ := pem.Decode(raw)
 	if block == nil {
@@ -862,8 +872,11 @@ func (b *Bot) postPRComment(cfg Config, gh, repo string, number int, body string
 				_ = json.NewDecoder(resp.Body).Decode(&out)
 				return out.ID, nil
 			}
+			respBody, _ := io.ReadAll(resp.Body)
+			b.log(fmt.Sprintf("⚠️ GitHub App 发评失败（HTTP %d: %s），降级使用 gh CLI", resp.StatusCode, truncate(strings.TrimSpace(string(respBody)), 140)))
+		} else {
+			b.log(fmt.Sprintf("⚠️ GitHub App 发评网络失败（%v），降级使用 gh CLI", err))
 		}
-		b.log(fmt.Sprintf("⚠️ GitHub App 发评失败，降级使用 gh CLI"))
 	} else if err != nil {
 		b.log(fmt.Sprintf("⚠️ GitHub App 鉴权失败（%v），降级使用 gh CLI", err))
 	}
@@ -3850,11 +3863,27 @@ func main() {
 			if patch.SkipDraft != nil {
 				cfg.SkipDraft = patch.SkipDraft
 			}
+			appAuthChanged := false
 			if patch.GitHubAppID != nil {
-				cfg.GitHubAppID = strings.TrimSpace(*patch.GitHubAppID)
+				newID := strings.TrimSpace(*patch.GitHubAppID)
+				if newID != cfg.GitHubAppID {
+					appAuthChanged = true
+				}
+				cfg.GitHubAppID = newID
 			}
 			if patch.GitHubAppPrivateKey != nil {
-				cfg.GitHubAppPrivateKey = strings.TrimSpace(*patch.GitHubAppPrivateKey)
+				newKey := strings.TrimSpace(*patch.GitHubAppPrivateKey)
+				if strings.Contains(newKey, "BEGIN") && strings.Contains(newKey, "PRIVATE KEY") {
+					pemBytes := []byte(strings.ReplaceAll(newKey, `\n`, "\n") + "\n")
+					pemPath := filepath.Join(bot.dataDir, "app.pem")
+					if err := os.WriteFile(pemPath, pemBytes, 0600); err == nil {
+						newKey = "~/.koklam-pr-bot/app.pem"
+					}
+				}
+				if newKey != cfg.GitHubAppPrivateKey {
+					appAuthChanged = true
+				}
+				cfg.GitHubAppPrivateKey = newKey
 			}
 			if patch.FallbackFixer != nil {
 				cfg.FallbackFixer = strings.TrimSpace(*patch.FallbackFixer)
@@ -3892,6 +3921,9 @@ func main() {
 			}
 			bot.mu.Lock()
 			bot.cfg = cfg
+			if appAuthChanged {
+				bot.appTokens = map[string]cachedInstallToken{}
+			}
 			writeJSONAtomic(bot.configPath, cfg)
 			bot.mu.Unlock()
 			bot.log("⚙️ 已保存新设置（实时生效）")

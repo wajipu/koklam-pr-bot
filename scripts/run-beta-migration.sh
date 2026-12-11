@@ -68,14 +68,14 @@ if [[ ${#MIG_LIST[@]} -gt 0 ]]; then
     fi
     base="$(basename "$f")"
     echo "  ▶ [第1遍] $base"
-    ssh -o BatchMode=yes -o ConnectTimeout=10 "$BETA_HOST" \
-      "docker exec -i ${PG_CONTAINER} psql -U ${PG_USER} -d ${PG_DB} -v ON_ERROR_STOP=1 -q" < "$f" || {
+    { printf 'SET ROLE koklam_owner;\n'; cat "$f"; } | ssh -o BatchMode=yes -o ConnectTimeout=10 "$BETA_HOST" \
+      "docker exec -i -e PGOPTIONS='-c client_min_messages=warning' ${PG_CONTAINER} psql -U ${PG_USER} -d ${PG_DB} -v ON_ERROR_STOP=1 -q" || {
       echo "ERROR: 迁移脚本第 1 遍执行失败: $base" >&2
       exit 1
     }
     echo "  ▶ [第2遍·幂等校验] $base"
-    ssh -o BatchMode=yes -o ConnectTimeout=10 "$BETA_HOST" \
-      "docker exec -i ${PG_CONTAINER} psql -U ${PG_USER} -d ${PG_DB} -v ON_ERROR_STOP=1 -q" < "$f" || {
+    { printf 'SET ROLE koklam_owner;\n'; cat "$f"; } | ssh -o BatchMode=yes -o ConnectTimeout=10 "$BETA_HOST" \
+      "docker exec -i -e PGOPTIONS='-c client_min_messages=warning' ${PG_CONTAINER} psql -U ${PG_USER} -d ${PG_DB} -v ON_ERROR_STOP=1 -q" || {
       echo "ERROR: 迁移脚本第 2 遍幂等重跑失败（请补齐 IF NOT EXISTS / ON CONFLICT）: $base" >&2
       exit 1
     }
@@ -94,8 +94,8 @@ if [[ ${#AUD_LIST[@]} -gt 0 ]]; then
     fi
     base="$(basename "$f")"
     echo "  🔍 [只读审计] $base"
-    ssh -o BatchMode=yes -o ConnectTimeout=10 "$BETA_HOST" \
-      "docker exec -i -e PGOPTIONS='-c default_transaction_read_only=on' ${PG_CONTAINER} psql -U ${PG_USER} -d ${PG_DB} -v ON_ERROR_STOP=1 -q" < "$f" || {
+    { printf 'SET ROLE koklam_owner;\n'; cat "$f"; } | ssh -o BatchMode=yes -o ConnectTimeout=10 "$BETA_HOST" \
+      "docker exec -i -e PGOPTIONS='-c default_transaction_read_only=on -c client_min_messages=warning' ${PG_CONTAINER} psql -U ${PG_USER} -d ${PG_DB} -v ON_ERROR_STOP=1 -q" || {
       echo "ERROR: 只读审计脚本校验未通过: $base" >&2
       exit 1
     }

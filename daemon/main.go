@@ -577,6 +577,8 @@ type Bot struct {
 	localCheckMu       sync.Mutex
 	dbMigrationMu      sync.Mutex
 	migrationApprovals map[string]bool
+	depStateCache      map[string]prStateCacheEntry
+	depResumeTried     map[string]bool
 	codeupSyncTimer    *time.Timer
 	codeupSyncAt     time.Time
 	betaHealth       *BetaHealthSnapshot
@@ -615,6 +617,8 @@ func newBot() *Bot {
 		enqueuedKeys:       make(map[string]bool),
 		appTokens:          make(map[string]cachedInstallToken),
 		migrationApprovals: make(map[string]bool),
+		depStateCache:      make(map[string]prStateCacheEntry),
+		depResumeTried:     make(map[string]bool),
 		nextScanTime:       time.Now().Add(3 * time.Second),
 		wakeScan:     make(chan struct{}, 1),
 		jobCh:        make(chan reviewJob, 128),
@@ -1609,6 +1613,7 @@ func (b *Bot) scanOnce() int {
 							go b.cleanupMergedWorktrees(cfg, repo, pr.HeadRefName)
 							go b.fetchLocalBaseBranch(cfg, repo, pr.BaseRefName)
 							b.scheduleCodeupSync(cfg, repo, pr.BaseRefName)
+							b.onPRMergedCascade(repo, pr.Number)
 							b.appendEvent(TimelineEvent{
 								Kind:    "done",
 								Actor:   "自动补合并",
@@ -1629,6 +1634,11 @@ func (b *Bot) scanOnce() int {
 						b.log(fmt.Sprintf("🛑 %s#%d %s，已取消自动补合并", short, pr.Number, ciDetail))
 					}
 				}
+			}
+
+			// Auto-un-draft companion Draft PRs whose declared upstream PR dependencies are all MERGED
+			if pr.IsDraft && sha8 != "" && boolDefault(cfg.AutoMerge, true) {
+				b.maybeAutoUnDraftDependentPR(cfg, gh, repo, pr)
 			}
 
 			// Auto-merge PRs that ALREADY passed review at current SHA (e.g. converted from Draft->Ready,
@@ -2467,6 +2477,7 @@ func (b *Bot) watchAndMergePR(repo string, pr GHPR, sha8 string) {
 				go b.cleanupMergedWorktrees(cfg, repo, pr.HeadRefName)
 				go b.fetchLocalBaseBranch(cfg, repo, pr.BaseRefName)
 				b.scheduleCodeupSync(cfg, repo, pr.BaseRefName)
+				b.onPRMergedCascade(repo, pr.Number)
 				b.appendEvent(TimelineEvent{
 					Kind:    "done",
 					Actor:   "自动合并",
@@ -2865,6 +2876,7 @@ func (b *Bot) executeReview(workerID int, job reviewJob) {
 						go b.cleanupMergedWorktrees(cfg, repo, pr.HeadRefName)
 						go b.fetchLocalBaseBranch(cfg, repo, pr.BaseRefName)
 						b.scheduleCodeupSync(cfg, repo, pr.BaseRefName)
+						b.onPRMergedCascade(repo, pr.Number)
 					} else {
 						mergeNote = "自动合并失败: " + truncate(strings.TrimSpace(stderr), 140)
 						finishStep("failed", mergeNote)
@@ -3688,6 +3700,7 @@ func main() {
 		go bot.cleanupMergedWorktrees(cfg, repo, prMeta.HeadRefName)
 		go bot.fetchLocalBaseBranch(cfg, repo, prMeta.BaseRefName)
 		bot.scheduleCodeupSync(cfg, repo, prMeta.BaseRefName)
+		bot.onPRMergedCascade(repo, req.Number)
 		bot.mu.Lock()
 		kept := bot.openPRs[:0]
 		for _, p := range bot.openPRs {

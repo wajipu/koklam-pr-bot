@@ -588,6 +588,7 @@ func (b *Bot) tryMergeAlreadyPassedPR(cfg Config, gh, repo string, pr GHPR, sha8
 	go b.cleanupMergedWorktrees(cfg, repo, pr.HeadRefName)
 	go b.fetchLocalBaseBranch(cfg, repo, pr.BaseRefName)
 	b.scheduleCodeupSync(cfg, repo, pr.BaseRefName)
+	b.onPRMergedCascade(repo, pr.Number)
 	b.appendEvent(TimelineEvent{
 		Kind:    "done",
 		Actor:   "自动合并",

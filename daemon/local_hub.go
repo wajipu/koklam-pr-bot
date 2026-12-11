@@ -599,29 +599,41 @@ func (b *Bot) tryMergeAlreadyPassedPR(cfg Config, gh, repo string, pr GHPR, sha8
 	})
 }
 
-// runPreMergeGates runs synchronous migration hard gate + local CI check right before merging.
+// runPreMergeGates runs local CI build check FIRST, then tiered Beta DB migration & audit plugin gate right before merging.
 func (b *Bot) runPreMergeGates(cfg Config, gh, repo string, pr GHPR, onProgress ...func(string)) (bool, string) {
 	var cb func(string)
 	if len(onProgress) > 0 {
 		cb = onProgress[0]
 	}
-	if cb != nil {
-		cb("核验数据库迁移硬门禁...")
+	// 1. Run local build/compile CI FIRST so Beta DB is never mutated if code fails to compile
+	okCI, ciMsg := b.runLocalCheck(cfg, repo, pr, cb)
+	if !okCI {
+		b.log(fmt.Sprintf("❌ %s#%d %s", shortRepoName(repo), pr.Number, ciMsg))
+		notifyMac("❌ 本机 CI 检查失败", fmt.Sprintf("%s#%d", shortRepoName(repo), pr.Number), ciMsg, "Basso")
+		b.addDecision(repo, pr, "local_ci_failed", ciMsg, ciMsg, nil)
+		return false, ciMsg
 	}
-	if okMig, migMsg := b.checkMigrationAuditGate(cfg, gh, repo, pr); !okMig {
+
+	// 2. Run tiered Beta DB migration & audit plugin gate
+	if cb != nil {
+		cb("核验 Beta 数据库迁移门禁...")
+	}
+	okMig, migMsg, waitingApproval := b.runMigrationPluginGate(cfg, gh, repo, pr, cb)
+	if !okMig {
+		if waitingApproval {
+			// Pending decision card (reason="db_migration") already created by runMigrationPluginGate
+			b.log(fmt.Sprintf("⏸️ %s#%d %s", shortRepoName(repo), pr.Number, migMsg))
+			return false, migMsg
+		}
 		b.log(fmt.Sprintf("🛑 %s#%d %s", shortRepoName(repo), pr.Number, migMsg))
 		notifyMac("🛑 迁移门禁未通过", fmt.Sprintf("%s#%d", shortRepoName(repo), pr.Number), migMsg, "Basso")
 		b.addDecision(repo, pr, "migration_gate", migMsg, migMsg, nil)
 		return false, migMsg
 	}
-	if okCI, ciMsg := b.runLocalCheck(cfg, repo, pr, cb); !okCI {
-		b.log(fmt.Sprintf("❌ %s#%d %s", shortRepoName(repo), pr.Number, ciMsg))
-		notifyMac("❌ 本机 CI 检查失败", fmt.Sprintf("%s#%d", shortRepoName(repo), pr.Number), ciMsg, "Basso")
-		b.addDecision(repo, pr, "local_ci_failed", ciMsg, ciMsg, nil)
-		return false, ciMsg
-	} else {
-		return true, ciMsg
+	if migMsg != "" && migMsg != "无需迁移门禁" && migMsg != "未涉及数据库迁移 SQL" {
+		return true, ciMsg + " · " + migMsg
 	}
+	return true, ciMsg
 }
 
 func (b *Bot) effectiveBetaMode(cfg Config) string {

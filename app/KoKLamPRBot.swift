@@ -318,6 +318,8 @@ struct BotConfigPayload: Codable, Equatable, Sendable {
     var beta_deploy_mode: String?
     var beta_deploy_script: String?
     var beta_debounce_minutes: Int?
+    var db_migration_mode: String?
+    var db_migration_script: String?
     var config_path: String?
 }
 
@@ -1488,35 +1490,72 @@ struct PopoverView: View {
                         .foregroundStyle(.primary)
                         .lineLimit(3)
 
-                    TextField("输入授权/修改决定（如：授权增加内部选店回执）", text: replyBinding)
-                        .textFieldStyle(.roundedBorder)
-                        .font(.system(size: 11.5))
-
-                    HStack(spacing: 6) {
-                        Button("授权并续接修复") {
-                            let txt = decisionReplies[dec.id] ?? ""
-                            store.replyDecision(id: dec.id, action: "authorize_fix", replyText: txt)
-                            decisionReplies.removeValue(forKey: dec.id)
-                            tab = .running
+                    if dec.reason == "db_migration" {
+                        if !dec.context.isEmpty {
+                            Text(dec.context)
+                                .font(.system(size: 10.5, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(6)
+                                .padding(7)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(Color.black.opacity(0.22), in: RoundedRectangle(cornerRadius: 6))
                         }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.mini)
 
-                        Button("直接合并") {
-                            store.mergePR(repo: dec.repo, number: dec.number)
-                            store.replyDecision(id: dec.id, action: "dismiss")
+                        HStack(spacing: 6) {
+                            Button("🗄️ 批准执行迁移并合并") {
+                                store.replyDecision(id: dec.id, action: "approve_migration", replyText: "批准在 Beta 库执行迁移并合并")
+                                tab = .running
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(.green)
+                            .controlSize(.mini)
+
+                            if let u = URL(string: dec.url) {
+                                Button("查看 PR") { NSWorkspace.shared.open(u) }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.mini)
+                            }
+
+                            Spacer()
+
+                            Button("忽略") {
+                                store.replyDecision(id: dec.id, action: "dismiss")
+                            }
+                            .buttonStyle(.plain)
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
                         }
-                        .buttonStyle(.bordered)
-                        .controlSize(.mini)
+                    } else {
+                        TextField("输入授权/修改决定（如：授权增加内部选店回执）", text: replyBinding)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.system(size: 11.5))
 
-                        Spacer()
+                        HStack(spacing: 6) {
+                            Button("授权并续接修复") {
+                                let txt = decisionReplies[dec.id] ?? ""
+                                store.replyDecision(id: dec.id, action: "authorize_fix", replyText: txt)
+                                decisionReplies.removeValue(forKey: dec.id)
+                                tab = .running
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.mini)
 
-                        Button("忽略") {
-                            store.replyDecision(id: dec.id, action: "dismiss")
+                            Button("直接合并") {
+                                store.mergePR(repo: dec.repo, number: dec.number)
+                                store.replyDecision(id: dec.id, action: "dismiss")
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+
+                            Spacer()
+
+                            Button("忽略") {
+                                store.replyDecision(id: dec.id, action: "dismiss")
+                            }
+                            .buttonStyle(.plain)
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
                         }
-                        .buttonStyle(.plain)
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
                     }
                 }
                 .padding(10)
@@ -2157,6 +2196,8 @@ struct SettingsSheetView: View {
     @State private var betaDeployMode = "local_script"
     @State private var betaDeployScript = "~/.koklam-pr-bot/scripts/deploy-koklam-beta.sh"
     @State private var betaDebounceMin = 5
+    @State private var dbMigrationMode = "auto_tiered"
+    @State private var dbMigrationScript = "~/.koklam-pr-bot/scripts/run-beta-migration.sh"
     @State private var saving = false
 
     private let efforts = ["low", "medium", "high", "max"]
@@ -2267,6 +2308,54 @@ struct SettingsSheetView: View {
                                         .textFieldStyle(.roundedBorder)
                                         .font(.system(size: 11, design: .monospaced))
                                     Text("默认本机 Maven 并行打包 → rsync 上传 → Beta 服务器原地构镜像并重启容器（约 1.5 分钟，自动清工作区与缓存）")
+                                        .font(.system(size: 10.5))
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                        }
+
+                        Divider().opacity(0.25)
+
+                        // Beta DB Migration Plugin
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack {
+                                Text("Beta DB 迁移执行插件（仅连接 koklam_beta）")
+                                    .font(.system(size: 11.5, weight: .semibold))
+                                    .foregroundStyle(.secondary)
+                                Spacer()
+                            }
+
+                            HStack(spacing: 4) {
+                                ForEach([("auto_tiered", "智能分级(低危自动)"), ("manual_approve", "全部一键审批"), ("disabled", "关闭(纯手动DBX)")], id: \.0) { pair in
+                                    let sel = dbMigrationMode == pair.0
+                                    Button(pair.1) {
+                                        dbMigrationMode = pair.0
+                                    }
+                                    .buttonStyle(.plain)
+                                    .font(.system(size: 11, weight: sel ? .semibold : .regular))
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 5)
+                                    .background(sel ? Color.accentColor : Color.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 6))
+                                    .foregroundStyle(sel ? .white : .primary)
+                                }
+                            }
+
+                            if dbMigrationMode != "disabled" {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    HStack {
+                                        Text("迁移执行脚本路径").font(.system(size: 11.5)).foregroundStyle(.secondary)
+                                        Spacer()
+                                        Button("打开脚本") {
+                                            let expanded = (dbMigrationScript as NSString).expandingTildeInPath
+                                            NSWorkspace.shared.open(URL(fileURLWithPath: expanded))
+                                        }
+                                        .buttonStyle(.bordered)
+                                        .controlSize(.mini)
+                                    }
+                                    TextField("~/.koklam-pr-bot/scripts/run-beta-migration.sh", text: $dbMigrationScript)
+                                        .textFieldStyle(.roundedBorder)
+                                        .font(.system(size: 11, design: .monospaced))
+                                    Text("过审且本机编译通过后执行：低危增量 SQL 自动在 Beta 跑 2 遍验证幂等 + 只读审计；命中 DROP/DELETE/TRUNCATE/ALTER TYPE 时弹窗一键审批")
                                         .font(.system(size: 10.5))
                                         .foregroundStyle(.secondary)
                                 }
@@ -2506,6 +2595,8 @@ struct SettingsSheetView: View {
                     current.beta_deploy_mode = betaDeployMode
                     current.beta_deploy_script = betaDeployScript.trimmingCharacters(in: .whitespacesAndNewlines)
                     current.beta_debounce_minutes = betaDebounceMin
+                    current.db_migration_mode = dbMigrationMode
+                    current.db_migration_script = dbMigrationScript.trimmingCharacters(in: .whitespacesAndNewlines)
                     saving = true
                     Task {
                         _ = await store.saveConfig(current)
@@ -2534,6 +2625,8 @@ struct SettingsSheetView: View {
             betaDeployMode = (loaded?.beta_deploy_mode?.isEmpty == false ? loaded?.beta_deploy_mode : nil) ?? "local_script"
             betaDeployScript = (loaded?.beta_deploy_script?.isEmpty == false ? loaded?.beta_deploy_script : nil) ?? "~/.koklam-pr-bot/scripts/deploy-koklam-beta.sh"
             betaDebounceMin = loaded?.beta_debounce_minutes ?? 5
+            dbMigrationMode = (loaded?.db_migration_mode?.isEmpty == false ? loaded?.db_migration_mode : nil) ?? "auto_tiered"
+            dbMigrationScript = (loaded?.db_migration_script?.isEmpty == false ? loaded?.db_migration_script : nil) ?? "~/.koklam-pr-bot/scripts/run-beta-migration.sh"
         }
     }
 }
@@ -3626,17 +3719,26 @@ struct MainStreamWindowView: View {
             }
 
             HStack(spacing: 8) {
-                Button("授权新开会话修复") {
-                    store.replyDecision(id: dec.id, action: "authorize_fix", replyText: "授权新开会话修复")
-                }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
+                if dec.reason == "db_migration" {
+                    Button("🗄️ 批准执行 Beta 迁移并合并") {
+                        store.replyDecision(id: dec.id, action: "approve_migration", replyText: "批准在 Beta 库执行迁移并合并")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.green)
+                    .controlSize(.small)
+                } else {
+                    Button("授权新开会话修复") {
+                        store.replyDecision(id: dec.id, action: "authorize_fix", replyText: "授权新开会话修复")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
 
-                Button("合并 PR") {
-                    store.replyDecision(id: dec.id, action: "merge", replyText: "直接合并 PR")
+                    Button("合并 PR") {
+                        store.replyDecision(id: dec.id, action: "merge", replyText: "直接合并 PR")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
 
                 Button("忽略") {
                     store.replyDecision(id: dec.id, action: "dismiss", replyText: "忽略")

@@ -295,6 +295,8 @@ type Config struct {
 	BetaDeployMode       string                     `json:"beta_deploy_mode"`      // local_script | codeup | disabled
 	BetaDeployScript     string                     `json:"beta_deploy_script"`    // e.g. ~/.koklam-pr-bot/scripts/deploy-koklam-beta.sh
 	BetaDebounceMinutes  *int                       `json:"beta_debounce_minutes"` // default 5
+	DBMigrationMode      string                     `json:"db_migration_mode"`     // auto_tiered | manual_approve | disabled
+	DBMigrationScript    string                     `json:"db_migration_script"`   // e.g. ~/.koklam-pr-bot/scripts/run-beta-migration.sh
 }
 
 func boolDefault(p *bool, def bool) bool {
@@ -572,8 +574,10 @@ type Bot struct {
 	nextScanTime  time.Time
 	enqueuedKeys    map[string]bool
 	appTokens       map[string]cachedInstallToken
-	localCheckMu     sync.Mutex
-	codeupSyncTimer  *time.Timer
+	localCheckMu       sync.Mutex
+	dbMigrationMu      sync.Mutex
+	migrationApprovals map[string]bool
+	codeupSyncTimer    *time.Timer
 	codeupSyncAt     time.Time
 	betaHealth       *BetaHealthSnapshot
 	lastAutoMergeTry map[string]string
@@ -607,10 +611,11 @@ func newBot() *Bot {
 		configPath:   filepath.Join(dataDir, "config.json"),
 		statePath:    filepath.Join(dataDir, "state.json"),
 		historyPath:  filepath.Join(dataDir, "history.json"),
-		activeTasks:  make(map[string]*ActiveTask),
-		enqueuedKeys: make(map[string]bool),
-		appTokens:    make(map[string]cachedInstallToken),
-		nextScanTime: time.Now().Add(3 * time.Second),
+		activeTasks:        make(map[string]*ActiveTask),
+		enqueuedKeys:       make(map[string]bool),
+		appTokens:          make(map[string]cachedInstallToken),
+		migrationApprovals: make(map[string]bool),
+		nextScanTime:       time.Now().Add(3 * time.Second),
 		wakeScan:     make(chan struct{}, 1),
 		jobCh:        make(chan reviewJob, 128),
 	}
@@ -3728,6 +3733,16 @@ func main() {
 			writeJSON(w, 200, map[string]any{"ok": true, "message": "已忽略"})
 			return
 		}
+		if req.Action == "approve_migration" {
+			ok, msg := bot.approveAndRunMigration(dec.Repo, dec.Number)
+			bot.recordResolvedDecision(dec, "approve_migration", "批准在 Beta 库执行迁移并合并", msg)
+			code := 200
+			if !ok {
+				code = 500
+			}
+			writeJSON(w, code, map[string]any{"ok": ok, "message": msg})
+			return
+		}
 		if req.Action == "merge" {
 			bot.recordResolvedDecision(dec, "merge", req.ReplyText, "用户拍板直接合并")
 			writeJSON(w, 200, map[string]any{"ok": true, "message": "已记录合并决策"})
@@ -3760,6 +3775,37 @@ func main() {
 			code = 500
 		}
 		writeJSON(w, code, map[string]any{"ok": ok, "message": msg})
+	})
+	mux.HandleFunc("/api/migration/approve", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeJSON(w, 405, map[string]any{"ok": false})
+			return
+		}
+		var req struct {
+			Repo   string `json:"repo"`
+			Number int    `json:"number"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		repo := strings.TrimSpace(req.Repo)
+		if repo == "" || req.Number <= 0 {
+			writeJSON(w, 400, map[string]any{"ok": false, "message": "缺少 repo 或 number"})
+			return
+		}
+		ok, msg := bot.approveAndRunMigration(repo, req.Number)
+		code := 200
+		if !ok {
+			code = 500
+		}
+		writeJSON(w, code, map[string]any{"ok": ok, "message": msg})
+	})
+	mux.HandleFunc("/api/migration/ledger", func(w http.ResponseWriter, r *http.Request) {
+		entries := bot.loadMigrationLedger()
+		// Return newest first (up to 50)
+		rev := make([]MigrationLedgerEntry, 0, len(entries))
+		for i := len(entries) - 1; i >= 0 && len(rev) < 50; i-- {
+			rev = append(rev, entries[i])
+		}
+		writeJSON(w, 200, map[string]any{"ok": true, "entries": rev, "total": len(entries)})
 	})
 	mux.HandleFunc("/api/decision/sync", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
@@ -3801,6 +3847,8 @@ func main() {
 				"beta_deploy_mode":      bot.effectiveBetaMode(cfg),
 				"beta_deploy_script":    bot.effectiveBetaScript(cfg),
 				"beta_debounce_minutes": bot.effectiveBetaDebounceMin(cfg),
+				"db_migration_mode":     bot.effectiveDBMigrationMode(cfg),
+				"db_migration_script":   bot.effectiveDBMigrationScript(cfg),
 				"config_path":           bot.configPath,
 			})
 		case http.MethodPost:
@@ -3827,6 +3875,8 @@ func main() {
 				BetaDeployMode      *string            `json:"beta_deploy_mode"`
 				BetaDeployScript    *string            `json:"beta_deploy_script"`
 				BetaDebounceMinutes *int               `json:"beta_debounce_minutes"`
+				DBMigrationMode     *string            `json:"db_migration_mode"`
+				DBMigrationScript   *string            `json:"db_migration_script"`
 			}
 			if err := json.NewDecoder(r.Body).Decode(&patch); err != nil {
 				writeJSON(w, 400, map[string]any{"ok": false, "message": "JSON 解析失败"})
@@ -3918,6 +3968,15 @@ func main() {
 			if patch.BetaDebounceMinutes != nil && *patch.BetaDebounceMinutes >= 0 && *patch.BetaDebounceMinutes <= 60 {
 				v := *patch.BetaDebounceMinutes
 				cfg.BetaDebounceMinutes = &v
+			}
+			if patch.DBMigrationMode != nil {
+				m := strings.ToLower(strings.TrimSpace(*patch.DBMigrationMode))
+				if m == "auto_tiered" || m == "manual_approve" || m == "disabled" {
+					cfg.DBMigrationMode = m
+				}
+			}
+			if patch.DBMigrationScript != nil {
+				cfg.DBMigrationScript = strings.TrimSpace(*patch.DBMigrationScript)
 			}
 			bot.mu.Lock()
 			bot.cfg = cfg

@@ -159,6 +159,45 @@ struct BetaHealthSnapshot: Codable, Equatable, Sendable {
     let error: String?
 }
 
+struct SSHHostCandidate: Codable, Equatable, Identifiable, Sendable {
+    var id: String { alias }
+    let alias: String
+    let host_name: String?
+    let user: String?
+}
+
+struct ServerContainerConfig: Codable, Equatable, Identifiable, Sendable {
+    var id: String { name }
+    var name: String
+    var label: String
+}
+
+struct ServerTargetConfig: Codable, Equatable, Identifiable, Sendable {
+    var id: String
+    var name: String
+    var ssh_host: String
+    var primary_container: String?
+    var rollback_image_repo: String?
+    var rollback_tag_prefix: String?
+    var allow_rollback: Bool?
+    var containers: [ServerContainerConfig]
+}
+
+struct ServerHealthSnapshot: Codable, Equatable, Identifiable, Sendable {
+    let id: String
+    let name: String
+    let ssh_host: String
+    let primary_container: String?
+    let allow_rollback: Bool?
+    let checked_at: String
+    let reachable: Bool
+    let all_healthy: Bool
+    let current_image: String
+    let services: [BetaServiceStatus]
+    let rollback_images: [String]?
+    let error: String?
+}
+
 struct DailyDigestResponse: Codable, Sendable {
     let ok: Bool
     let day: String
@@ -188,6 +227,7 @@ struct BotSnapshot: Codable, Equatable, Sendable {
     let timeline_events: [TimelineEventItem]?
     let codeup_sync_pending_sec: Int?
     let beta_health: BetaHealthSnapshot?
+    let servers_health: [ServerHealthSnapshot]?
 }
 
 struct PipelineStep: Codable, Equatable, Sendable {
@@ -320,6 +360,8 @@ struct BotConfigPayload: Codable, Equatable, Sendable {
     var beta_debounce_minutes: Int?
     var db_migration_mode: String?
     var db_migration_script: String?
+    var servers: [ServerTargetConfig]?
+    var ssh_hosts: [SSHHostCandidate]?
     var config_path: String?
 }
 
@@ -359,6 +401,7 @@ final class BotStore: ObservableObject {
     @Published var timelineEvents: [TimelineEventItem] = []
     @Published var codeupSyncPendingSec: Int = 0
     @Published var betaHealth: BetaHealthSnapshot?
+    @Published var serversHealth: [ServerHealthSnapshot] = []
     @Published var toastMessage: String?
     @Published var lastError: String?
 
@@ -594,6 +637,8 @@ final class BotStore: ObservableObject {
         let cSec = d.codeup_sync_pending_sec ?? 0
         if codeupSyncPendingSec != cSec { codeupSyncPendingSec = cSec }
         if betaHealth != d.beta_health { betaHealth = d.beta_health }
+        let sh = d.servers_health ?? []
+        if serversHealth != sh { serversHealth = sh }
     }
 
     func markPRReady(repo: String = "", number: Int = 0, allDrafts: Bool = false) {
@@ -637,6 +682,67 @@ final class BotStore: ObservableObject {
             let ok = await post(path: "api/beta-rollback", body: ["image": image])
             showToast(ok ? "⏪ 已触发 Beta 回滚，约 10 秒完成" : "触发回滚失败")
             refreshNow()
+        }
+    }
+
+    func refreshServersHealthNow() async -> [ServerHealthSnapshot] {
+        guard let url = URL(string: "http://127.0.0.1:18787/api/servers-health") else { return serversHealth }
+        do {
+            let (data, _) = try await localSession.data(from: url)
+            struct Resp: Decodable { let ok: Bool; let servers: [ServerHealthSnapshot]? }
+            let resp = try JSONDecoder().decode(Resp.self, from: data)
+            if let list = resp.servers {
+                serversHealth = list
+                return list
+            }
+            return serversHealth
+        } catch {
+            return serversHealth
+        }
+    }
+
+    func fetchServerLogs(serverID: String, container: String = "", lines: Int = 100) async -> String {
+        var comps = URLComponents(string: "http://127.0.0.1:18787/api/server-logs")
+        var items = [
+            URLQueryItem(name: "id", value: serverID),
+            URLQueryItem(name: "lines", value: String(lines))
+        ]
+        if !container.isEmpty {
+            items.append(URLQueryItem(name: "container", value: container))
+        }
+        comps?.queryItems = items
+        guard let url = comps?.url else { return "URL 错误" }
+        do {
+            let (data, _) = try await localSession.data(from: url)
+            if let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let logs = obj["logs"] as? String {
+                return logs
+            }
+            return "无日志输出"
+        } catch {
+            return "拉取日志失败：\(error.localizedDescription)"
+        }
+    }
+
+    func discoverServerContainers(sshHost: String) async -> (Bool, [ServerContainerConfig], String) {
+        guard let url = URL(string: "http://127.0.0.1:18787/api/server-discover") else {
+            return (false, [], "URL 错误")
+        }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try? JSONSerialization.data(withJSONObject: ["ssh_host": sshHost])
+        do {
+            let (data, _) = try await localSession.data(for: req)
+            struct Resp: Decodable {
+                let ok: Bool
+                let containers: [ServerContainerConfig]?
+                let message: String?
+            }
+            let r = try JSONDecoder().decode(Resp.self, from: data)
+            return (r.ok, r.containers ?? [], r.message ?? (r.ok ? "探测成功" : "探测失败"))
+        } catch {
+            return (false, [], "探测失败：\(error.localizedDescription)")
         }
     }
 
@@ -2198,6 +2304,16 @@ struct SettingsSheetView: View {
     @State private var betaDebounceMin = 5
     @State private var dbMigrationMode = "auto_tiered"
     @State private var dbMigrationScript = "~/.koklam-pr-bot/scripts/run-beta-migration.sh"
+    @State private var serversList: [ServerTargetConfig] = []
+    @State private var sshHostCandidates: [SSHHostCandidate] = []
+    @State private var editingServerID: String? = nil
+    @State private var srvName = ""
+    @State private var srvSSHHost = ""
+    @State private var srvPrimaryContainer = ""
+    @State private var srvContainersText = ""
+    @State private var srvAllowRollback = false
+    @State private var srvDiscovering = false
+    @State private var srvDiscoverMsg = ""
     @State private var saving = false
 
     private let efforts = ["low", "medium", "high", "max"]
@@ -2360,6 +2476,242 @@ struct SettingsSheetView: View {
                                         .foregroundStyle(.secondary)
                                 }
                             }
+                        }
+
+                        Divider().opacity(0.25)
+
+                        // Multi-Server Health Monitoring
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack {
+                                Text("服务器状态监控 (\(serversList.count))")
+                                    .font(.system(size: 11.5, weight: .semibold))
+                                    .foregroundStyle(.secondary)
+                                Spacer()
+                                if editingServerID != nil {
+                                    Button("取消编辑") {
+                                        editingServerID = nil
+                                        srvName = ""
+                                        srvSSHHost = ""
+                                        srvPrimaryContainer = ""
+                                        srvContainersText = ""
+                                        srvAllowRollback = false
+                                        srvDiscoverMsg = ""
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.mini)
+                                }
+                            }
+
+                            ForEach(serversList) { srv in
+                                HStack(spacing: 8) {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        HStack(spacing: 6) {
+                                            Text(srv.name)
+                                                .font(.system(size: 12, weight: .semibold))
+                                            Text(srv.ssh_host)
+                                                .font(.system(size: 11, design: .monospaced))
+                                                .foregroundStyle(.secondary)
+                                            if srv.allow_rollback == true {
+                                                Text("可回滚")
+                                                    .font(.system(size: 9.5, weight: .medium))
+                                                    .padding(.horizontal, 5)
+                                                    .padding(.vertical, 1)
+                                                    .background(Color.orange.opacity(0.18), in: Capsule())
+                                                    .foregroundStyle(.orange)
+                                            }
+                                        }
+                                        Text(srv.containers.isEmpty ? "自动监控全部运行中容器" : "监控 \(srv.containers.count) 个容器：" + srv.containers.map { $0.label }.joined(separator: "、"))
+                                            .font(.system(size: 10.5))
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(1)
+                                    }
+                                    Spacer()
+                                    Button("编辑") {
+                                        editingServerID = srv.id
+                                        srvName = srv.name
+                                        srvSSHHost = srv.ssh_host
+                                        srvPrimaryContainer = srv.primary_container ?? ""
+                                        srvContainersText = srv.containers.map { "\($0.name)=\($0.label)" }.joined(separator: "\n")
+                                        srvAllowRollback = srv.allow_rollback ?? false
+                                        srvDiscoverMsg = ""
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.mini)
+                                    Button {
+                                        serversList.removeAll { $0.id == srv.id }
+                                        if editingServerID == srv.id { editingServerID = nil }
+                                    } label: {
+                                        Image(systemName: "trash")
+                                            .font(.system(size: 11))
+                                            .foregroundStyle(.red.opacity(0.8))
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 6)
+                                .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 7))
+                            }
+
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text(editingServerID == nil ? "添加新服务器（从本机 ~/.ssh/config 一键选择并设置标签）" : "编辑服务器：\(srvName)")
+                                    .font(.system(size: 11, weight: .medium))
+                                    .foregroundStyle(.secondary)
+
+                                if !sshHostCandidates.isEmpty {
+                                    ScrollView(.horizontal, showsIndicators: false) {
+                                        HStack(spacing: 6) {
+                                            ForEach(sshHostCandidates) { cand in
+                                                let isPicked = srvSSHHost == cand.alias
+                                                let alreadyAdded = serversList.contains(where: { $0.ssh_host == cand.alias })
+                                                Button {
+                                                    srvSSHHost = cand.alias
+                                                    if srvName.trimmingCharacters(in: .whitespaces).isEmpty || editingServerID == nil {
+                                                        let low = cand.alias.lowercased()
+                                                        if low.contains("release") {
+                                                            srvName = "Release"
+                                                        } else if low == "koklam" {
+                                                            srvName = "Beta"
+                                                        } else {
+                                                            srvName = cand.alias
+                                                        }
+                                                    }
+                                                    srvDiscovering = true
+                                                    srvDiscoverMsg = ""
+                                                    Task {
+                                                        let (ok, found, msg) = await store.discoverServerContainers(sshHost: cand.alias)
+                                                        srvDiscovering = false
+                                                        srvDiscoverMsg = msg
+                                                        if ok && !found.isEmpty {
+                                                            srvContainersText = found.map { "\($0.name)=\($0.label)" }.joined(separator: "\n")
+                                                            srvPrimaryContainer = found.first?.name ?? ""
+                                                        }
+                                                    }
+                                                } label: {
+                                                    HStack(spacing: 4) {
+                                                        Image(systemName: alreadyAdded ? "checkmark.circle.fill" : "terminal")
+                                                            .font(.system(size: 10))
+                                                            .foregroundStyle(alreadyAdded ? .green : (isPicked ? .white : .cyan))
+                                                        Text(cand.alias)
+                                                            .font(.system(size: 11, weight: .medium, design: .monospaced))
+                                                        if let hn = cand.host_name, !hn.isEmpty, hn != cand.alias {
+                                                            Text(hn)
+                                                                .font(.system(size: 10, design: .monospaced))
+                                                                .foregroundStyle(isPicked ? .white.opacity(0.8) : .secondary)
+                                                        }
+                                                    }
+                                                    .padding(.horizontal, 8)
+                                                    .padding(.vertical, 4)
+                                                    .background(isPicked ? Color.accentColor : Color.primary.opacity(0.08), in: Capsule())
+                                                    .foregroundStyle(isPicked ? .white : .primary)
+                                                }
+                                                .buttonStyle(.plain)
+                                            }
+                                        }
+                                    }
+                                }
+
+                                HStack(spacing: 6) {
+                                    TextField("标签名称（如 Release）", text: $srvName)
+                                        .textFieldStyle(.roundedBorder)
+                                        .font(.system(size: 11.5))
+                                        .frame(width: 145)
+                                    TextField("SSH Host（可点上方选择或手填）", text: $srvSSHHost)
+                                        .textFieldStyle(.roundedBorder)
+                                        .font(.system(size: 11.5, design: .monospaced))
+                                    Button(srvDiscovering ? "探测中..." : "🔍 探测容器") {
+                                        let host = srvSSHHost.trimmingCharacters(in: .whitespacesAndNewlines)
+                                        guard !host.isEmpty else { return }
+                                        srvDiscovering = true
+                                        srvDiscoverMsg = ""
+                                        Task {
+                                            let (ok, found, msg) = await store.discoverServerContainers(sshHost: host)
+                                            srvDiscovering = false
+                                            srvDiscoverMsg = msg
+                                            if ok && !found.isEmpty {
+                                                srvContainersText = found.map { "\($0.name)=\($0.label)" }.joined(separator: "\n")
+                                                if srvPrimaryContainer.isEmpty, let first = found.first {
+                                                    srvPrimaryContainer = first.name
+                                                }
+                                            }
+                                        }
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
+                                    .disabled(srvDiscovering || srvSSHHost.trimmingCharacters(in: .whitespaces).isEmpty)
+                                }
+
+                                if !srvDiscoverMsg.isEmpty {
+                                    Text(srvDiscoverMsg)
+                                        .font(.system(size: 10.5))
+                                        .foregroundStyle(.secondary)
+                                }
+
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text("监控容器（每行一个：容器名=显示名；留空则自动监控全部运行中容器）")
+                                        .font(.system(size: 10.5))
+                                        .foregroundStyle(.secondary)
+                                    TextEditor(text: $srvContainersText)
+                                        .font(.system(size: 11, design: .monospaced))
+                                        .frame(height: 66)
+                                        .padding(4)
+                                        .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 6))
+                                        .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Color.primary.opacity(0.14), lineWidth: 0.7))
+                                }
+
+                                HStack(spacing: 8) {
+                                    TextField("主容器名（可选，用于展示版本与默认日志）", text: $srvPrimaryContainer)
+                                        .textFieldStyle(.roundedBorder)
+                                        .font(.system(size: 11, design: .monospaced))
+                                    Toggle("允许回滚", isOn: $srvAllowRollback)
+                                        .toggleStyle(.checkbox)
+                                        .font(.system(size: 11))
+                                    Button(editingServerID == nil ? "添加服务器" : "更新服务器") {
+                                        let name = srvName.trimmingCharacters(in: .whitespacesAndNewlines)
+                                        let host = srvSSHHost.trimmingCharacters(in: .whitespacesAndNewlines)
+                                        guard !name.isEmpty, !host.isEmpty else { return }
+                                        let parsedContainers: [ServerContainerConfig] = srvContainersText
+                                            .split(separator: "\n")
+                                            .compactMap { rawLine in
+                                                let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+                                                if line.isEmpty { return nil }
+                                                let parts = line.split(separator: "=", maxSplits: 1).map { $0.trimmingCharacters(in: .whitespaces) }
+                                                let cname = parts[0]
+                                                let clabel = parts.count > 1 && !parts[1].isEmpty ? parts[1] : cname
+                                                return ServerContainerConfig(name: cname, label: clabel)
+                                            }
+                                        let primary = srvPrimaryContainer.trimmingCharacters(in: .whitespacesAndNewlines)
+                                        let existing = editingServerID.flatMap { eid in serversList.first(where: { $0.id == eid }) }
+                                        let newID = editingServerID ?? name.lowercased().replacingOccurrences(of: " ", with: "-")
+                                        let item = ServerTargetConfig(
+                                            id: newID,
+                                            name: name,
+                                            ssh_host: host,
+                                            primary_container: primary.isEmpty ? parsedContainers.first?.name : primary,
+                                            rollback_image_repo: existing?.rollback_image_repo,
+                                            rollback_tag_prefix: existing?.rollback_tag_prefix,
+                                            allow_rollback: srvAllowRollback,
+                                            containers: parsedContainers
+                                        )
+                                        if let eid = editingServerID, let idx = serversList.firstIndex(where: { $0.id == eid }) {
+                                            serversList[idx] = item
+                                        } else {
+                                            serversList.append(item)
+                                        }
+                                        editingServerID = nil
+                                        srvName = ""
+                                        srvSSHHost = ""
+                                        srvPrimaryContainer = ""
+                                        srvContainersText = ""
+                                        srvAllowRollback = false
+                                        srvDiscoverMsg = ""
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                    .controlSize(.small)
+                                    .disabled(srvName.trimmingCharacters(in: .whitespaces).isEmpty || srvSSHHost.trimmingCharacters(in: .whitespaces).isEmpty)
+                                }
+                            }
+                            .padding(8)
+                            .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 8))
                         }
 
                         Divider().opacity(0.25)
@@ -2597,6 +2949,8 @@ struct SettingsSheetView: View {
                     current.beta_debounce_minutes = betaDebounceMin
                     current.db_migration_mode = dbMigrationMode
                     current.db_migration_script = dbMigrationScript.trimmingCharacters(in: .whitespacesAndNewlines)
+                    current.servers = serversList
+                    current.ssh_hosts = nil
                     saving = true
                     Task {
                         _ = await store.saveConfig(current)
@@ -2627,6 +2981,8 @@ struct SettingsSheetView: View {
             betaDebounceMin = loaded?.beta_debounce_minutes ?? 5
             dbMigrationMode = (loaded?.db_migration_mode?.isEmpty == false ? loaded?.db_migration_mode : nil) ?? "auto_tiered"
             dbMigrationScript = (loaded?.db_migration_script?.isEmpty == false ? loaded?.db_migration_script : nil) ?? "~/.koklam-pr-bot/scripts/run-beta-migration.sh"
+            serversList = loaded?.servers ?? []
+            sshHostCandidates = loaded?.ssh_hosts ?? []
         }
     }
 }
@@ -2774,6 +3130,8 @@ struct MainStreamWindowView: View {
     @State private var showSettings = false
     @State private var showDigestSheet = false
     @State private var showBetaHealthSheet = false
+    @State private var selectedServerID: String = ""
+    @State private var selectedLogContainer: String = ""
     @State private var digestMarkdown = ""
     @State private var digestLoading = false
     @State private var betaLogsText = ""
@@ -2897,30 +3255,58 @@ struct MainStreamWindowView: View {
             }
             .buttonStyle(.plain)
 
-            Button {
-                showBetaHealthSheet = true
-            } label: {
-                let bh = store.betaHealth
-                let dotCol: Color = {
-                    guard let bh = bh else { return .gray }
-                    if !bh.reachable { return .orange }
-                    return bh.all_healthy ? .green : .red
-                }()
-                HStack(spacing: 4) {
-                    Circle().fill(dotCol).frame(width: 6, height: 6)
-                    Text("Beta")
-                        .font(.system(size: 11, weight: .medium))
-                        .lineLimit(1)
-                        .fixedSize()
+            if store.serversHealth.isEmpty {
+                Button {
+                    selectedServerID = "beta"
+                    showBetaHealthSheet = true
+                } label: {
+                    let bh = store.betaHealth
+                    let dotCol: Color = {
+                        guard let bh = bh else { return .gray }
+                        if !bh.reachable { return .orange }
+                        return bh.all_healthy ? .green : .red
+                    }()
+                    HStack(spacing: 4) {
+                        Circle().fill(dotCol).frame(width: 6, height: 6)
+                        Text("Beta")
+                            .font(.system(size: 11, weight: .medium))
+                            .lineLimit(1)
+                            .fixedSize()
+                    }
+                    .foregroundStyle(.white.opacity(0.86))
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(Color.white.opacity(0.06), in: Capsule())
+                    .overlay(Capsule().strokeBorder(dotCol.opacity(0.32), lineWidth: 0.7))
                 }
-                .foregroundStyle(.white.opacity(0.86))
-                .padding(.horizontal, 8)
-                .padding(.vertical, 4)
-                .background(Color.white.opacity(0.06), in: Capsule())
-                .overlay(Capsule().strokeBorder(dotCol.opacity(0.32), lineWidth: 0.7))
+                .buttonStyle(.plain)
+                .help("服务器状态、日志与运维")
+            } else {
+                ForEach(store.serversHealth) { srv in
+                    Button {
+                        selectedServerID = srv.id
+                        selectedLogContainer = srv.primary_container ?? srv.services.first?.name ?? ""
+                        betaLogsText = ""
+                        showBetaHealthSheet = true
+                    } label: {
+                        let dotCol: Color = !srv.reachable ? .orange : (srv.all_healthy ? .green : .red)
+                        HStack(spacing: 4) {
+                            Circle().fill(dotCol).frame(width: 6, height: 6)
+                            Text(srv.name)
+                                .font(.system(size: 11, weight: .medium))
+                                .lineLimit(1)
+                                .fixedSize()
+                        }
+                        .foregroundStyle(.white.opacity(0.86))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(Color.white.opacity(0.06), in: Capsule())
+                        .overlay(Capsule().strokeBorder(dotCol.opacity(0.32), lineWidth: 0.7))
+                    }
+                    .buttonStyle(.plain)
+                    .help("\(srv.name) (\(srv.ssh_host)) 状态与日志")
+                }
             }
-            .buttonStyle(.plain)
-            .help("Beta 线上体检、日志与一键回滚")
 
             Spacer(minLength: 8)
 
@@ -4399,17 +4785,24 @@ struct MainStreamWindowView: View {
     }
 
     private var betaHealthSheetView: some View {
-        let bh = store.betaHealth
-        let rollbackList = (bh?.rollback_images ?? []).filter { $0 != bh?.current_image }
+        let allServers = store.serversHealth
+        let activeSrv: ServerHealthSnapshot? = allServers.first(where: { $0.id == selectedServerID }) ?? allServers.first
+        let rollbackList = (activeSrv?.rollback_images ?? []).filter { $0 != activeSrv?.current_image }
         return VStack(spacing: 0) {
-            HStack {
-                Label("Beta 线上体检与一键回滚", systemImage: "stethoscope")
+            HStack(spacing: 8) {
+                Label("服务器状态巡检", systemImage: "server.rack")
                     .font(.system(size: 14, weight: .bold))
                 Spacer()
-                Button(betaHealthRefreshing ? "巡检中..." : "刷新状态") {
+                Button("管理服务器") {
+                    showBetaHealthSheet = false
+                    showSettings = true
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                Button(betaHealthRefreshing ? "巡检中..." : "刷新全部") {
                     betaHealthRefreshing = true
                     Task {
-                        _ = await store.refreshBetaHealthNow()
+                        _ = await store.refreshServersHealthNow()
                         betaHealthRefreshing = false
                     }
                 }
@@ -4421,23 +4814,62 @@ struct MainStreamWindowView: View {
                     .controlSize(.small)
             }
             .padding(14)
+
+            if allServers.count > 1 {
+                HStack(spacing: 6) {
+                    ForEach(allServers) { srv in
+                        let sel = srv.id == activeSrv?.id
+                        let dotCol: Color = !srv.reachable ? .orange : (srv.all_healthy ? .green : .red)
+                        Button {
+                            selectedServerID = srv.id
+                            selectedLogContainer = srv.primary_container ?? srv.services.first?.name ?? ""
+                            betaLogsText = ""
+                        } label: {
+                            HStack(spacing: 5) {
+                                Circle().fill(dotCol).frame(width: 6, height: 6)
+                                Text(srv.name)
+                                    .font(.system(size: 12, weight: sel ? .semibold : .regular))
+                                Text("(\(srv.ssh_host))")
+                                    .font(.system(size: 10.5, design: .monospaced))
+                                    .foregroundStyle(.secondary)
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(sel ? Color.accentColor.opacity(0.24) : Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 7))
+                            .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(sel ? Color.accentColor.opacity(0.65) : Color.white.opacity(0.08), lineWidth: 0.8))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    Spacer()
+                }
+                .padding(.horizontal, 14)
+                .padding(.bottom, 10)
+            }
             Divider().opacity(0.2)
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
-                    if let bh = bh {
+                    if let srv = activeSrv {
                         // Services list
                         VStack(alignment: .leading, spacing: 8) {
                             HStack {
-                                Text("核心容器状态")
+                                Text("\(srv.name) 容器状态 · \(srv.ssh_host)")
                                     .font(.system(size: 12, weight: .semibold))
                                     .foregroundStyle(.secondary)
                                 Spacer()
-                                Text(bh.reachable ? (bh.all_healthy ? "全部健康" : "存在异常") : "SSH 不可达")
+                                Text(srv.reachable ? (srv.all_healthy ? "全部健康" : "存在异常") : "SSH 不可达")
                                     .font(.system(size: 11, weight: .semibold))
-                                    .foregroundStyle(bh.reachable ? (bh.all_healthy ? .green : .red) : .orange)
+                                    .foregroundStyle(srv.reachable ? (srv.all_healthy ? .green : .red) : .orange)
                             }
-                            ForEach(bh.services) { svc in
+                            if let err = srv.error, !err.isEmpty {
+                                Text("连接错误：\(err)")
+                                    .font(.system(size: 11, design: .monospaced))
+                                    .foregroundStyle(.orange)
+                                    .padding(8)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 7))
+                            }
+                            ForEach(srv.services) { svc in
                                 HStack(spacing: 8) {
                                     Image(systemName: svc.healthy ? "checkmark.circle.fill" : "xmark.circle.fill")
                                         .foregroundStyle(svc.healthy ? .green : .red)
@@ -4450,71 +4882,85 @@ struct MainStreamWindowView: View {
                                             .lineLimit(1)
                                     }
                                     Spacer()
+                                    Button("日志") {
+                                        selectedLogContainer = svc.name
+                                        betaLogsLoading = true
+                                        Task {
+                                            betaLogsText = await store.fetchServerLogs(serverID: srv.id, container: svc.name, lines: 80)
+                                            betaLogsLoading = false
+                                        }
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.mini)
+                                    .disabled(betaLogsLoading)
                                 }
                                 .padding(9)
                                 .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 8))
                             }
                         }
 
-                        // Rollback section
-                        VStack(alignment: .leading, spacing: 8) {
-                            HStack {
-                                Text("一键回滚历史版本（约 10 秒）")
-                                    .font(.system(size: 12, weight: .semibold))
-                                    .foregroundStyle(.secondary)
-                                Spacer()
-                                if let firstPrev = rollbackList.first {
-                                    Button("回滚上一版") {
-                                        store.rollbackBeta(image: firstPrev)
-                                        showBetaHealthSheet = false
-                                    }
-                                    .buttonStyle(.borderedProminent)
-                                    .tint(.orange)
-                                    .controlSize(.small)
-                                }
-                            }
-                            if rollbackList.isEmpty {
-                                Text("暂无可回滚的更早 beta-local 镜像（再发 1 个版本后即可一键回滚）。")
-                                    .font(.system(size: 11.5))
-                                    .foregroundStyle(.secondary)
-                            } else {
-                                ForEach(rollbackList, id: \.self) { img in
-                                    HStack {
-                                        Text(img)
-                                            .font(.system(size: 11.5, design: .monospaced))
-                                            .foregroundStyle(.white.opacity(0.85))
-                                        Spacer()
-                                        Button("切回此版") {
-                                            store.rollbackBeta(image: img)
+                        // Rollback section (only when allow_rollback is enabled on this server)
+                        if srv.allow_rollback == true {
+                            VStack(alignment: .leading, spacing: 8) {
+                                HStack {
+                                    Text("一键回滚历史版本（约 10 秒）")
+                                        .font(.system(size: 12, weight: .semibold))
+                                        .foregroundStyle(.secondary)
+                                    Spacer()
+                                    if let firstPrev = rollbackList.first {
+                                        Button("回滚上一版") {
+                                            store.rollbackBeta(image: firstPrev)
                                             showBetaHealthSheet = false
                                         }
-                                        .buttonStyle(.bordered)
-                                        .controlSize(.mini)
+                                        .buttonStyle(.borderedProminent)
+                                        .tint(.orange)
+                                        .controlSize(.small)
                                     }
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 6)
-                                    .background(Color.white.opacity(0.04), in: RoundedRectangle(cornerRadius: 7))
+                                }
+                                if rollbackList.isEmpty {
+                                    Text("暂无可回滚的更早镜像。")
+                                        .font(.system(size: 11.5))
+                                        .foregroundStyle(.secondary)
+                                } else {
+                                    ForEach(rollbackList, id: \.self) { img in
+                                        HStack {
+                                            Text(img)
+                                                .font(.system(size: 11.5, design: .monospaced))
+                                                .foregroundStyle(.white.opacity(0.85))
+                                            Spacer()
+                                            Button("切回此版") {
+                                                store.rollbackBeta(image: img)
+                                                showBetaHealthSheet = false
+                                            }
+                                            .buttonStyle(.bordered)
+                                            .controlSize(.mini)
+                                        }
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 6)
+                                        .background(Color.white.opacity(0.04), in: RoundedRectangle(cornerRadius: 7))
+                                    }
                                 }
                             }
                         }
 
                         // Live server logs preview
                         VStack(alignment: .leading, spacing: 6) {
+                            let targetContainer = selectedLogContainer.isEmpty ? (srv.primary_container ?? srv.services.first?.name ?? "") : selectedLogContainer
                             HStack {
-                                Text("Beta 主服务最近日志")
+                                Text("容器日志（\(targetContainer.isEmpty ? "默认" : targetContainer)）")
                                     .font(.system(size: 12, weight: .semibold))
                                     .foregroundStyle(.secondary)
                                 Spacer()
                                 Button(betaLogsLoading ? "拉取中..." : "拉取最新 80 行") {
                                     betaLogsLoading = true
                                     Task {
-                                        betaLogsText = await store.fetchBetaLogs()
+                                        betaLogsText = await store.fetchServerLogs(serverID: srv.id, container: targetContainer, lines: 80)
                                         betaLogsLoading = false
                                     }
                                 }
                                 .buttonStyle(.bordered)
                                 .controlSize(.mini)
-                                .disabled(betaLogsLoading)
+                                .disabled(betaLogsLoading || targetContainer.isEmpty)
                             }
                             if !betaLogsText.isEmpty {
                                 Text(betaLogsText)
@@ -4527,7 +4973,7 @@ struct MainStreamWindowView: View {
                             }
                         }
                     } else {
-                        ProgressView("正在体检 Beta 服务器...")
+                        ProgressView("正在体检服务器...")
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 40)
                     }
@@ -4535,12 +4981,17 @@ struct MainStreamWindowView: View {
                 .padding(14)
             }
         }
-        .frame(width: isPopover ? 500 : 600, height: 500)
+        .frame(width: isPopover ? 540 : 640, height: 540)
         .task {
-            if store.betaHealth == nil {
+            if store.serversHealth.isEmpty {
                 betaHealthRefreshing = true
-                _ = await store.refreshBetaHealthNow()
+                let list = await store.refreshServersHealthNow()
+                if selectedServerID.isEmpty, let first = list.first {
+                    selectedServerID = first.id
+                }
                 betaHealthRefreshing = false
+            } else if selectedServerID.isEmpty, let first = store.serversHealth.first {
+                selectedServerID = first.id
             }
         }
     }

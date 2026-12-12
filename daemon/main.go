@@ -297,6 +297,7 @@ type Config struct {
 	BetaDebounceMinutes  *int                       `json:"beta_debounce_minutes"` // default 5
 	DBMigrationMode      string                     `json:"db_migration_mode"`     // auto_tiered | manual_approve | disabled
 	DBMigrationScript    string                     `json:"db_migration_script"`   // e.g. ~/.koklam-pr-bot/scripts/run-beta-migration.sh
+	Servers              []ServerTargetConfig       `json:"servers,omitempty"`     // configurable multi-server health targets
 }
 
 func boolDefault(p *bool, def bool) bool {
@@ -534,8 +535,9 @@ type Snapshot struct {
 	ResolvedDecisions []ResolvedDecision `json:"resolved_decisions"`
 	ChatMessages      []ChatMessage       `json:"chat_messages"`
 	TimelineEvents    []TimelineEvent     `json:"timeline_events"`
-	CodeupSyncInSec   int                 `json:"codeup_sync_pending_sec"`
-	BetaHealth        *BetaHealthSnapshot `json:"beta_health,omitempty"`
+	CodeupSyncInSec   int                    `json:"codeup_sync_pending_sec"`
+	BetaHealth        *BetaHealthSnapshot    `json:"beta_health,omitempty"`
+	ServersHealth     []ServerHealthSnapshot `json:"servers_health,omitempty"`
 }
 
 type reviewJob struct {
@@ -582,10 +584,12 @@ type Bot struct {
 	codeupSyncTimer    *time.Timer
 	codeupSyncAt     time.Time
 	betaHealth       *BetaHealthSnapshot
+	serversHealth    []ServerHealthSnapshot
 	lastAutoMergeTry map[string]string
 
-	wakeScan chan struct{}
-	jobCh    chan reviewJob
+	wakeScan        chan struct{}
+	wakeServerProbe chan struct{}
+	jobCh           chan reviewJob
 }
 
 func newBot() *Bot {
@@ -620,8 +624,9 @@ func newBot() *Bot {
 		depStateCache:      make(map[string]prStateCacheEntry),
 		depResumeTried:     make(map[string]bool),
 		nextScanTime:       time.Now().Add(3 * time.Second),
-		wakeScan:     make(chan struct{}, 1),
-		jobCh:        make(chan reviewJob, 128),
+		wakeScan:           make(chan struct{}, 1),
+		wakeServerProbe:    make(chan struct{}, 1),
+		jobCh:              make(chan reviewJob, 128),
 	}
 	b.reloadConfig()
 	b.loadState()
@@ -3215,6 +3220,7 @@ func (b *Bot) snapshot() Snapshot {
 		TimelineEvents:    events,
 		CodeupSyncInSec:   codeupIn,
 		BetaHealth:        b.betaHealth,
+		ServersHealth:     append([]ServerHealthSnapshot(nil), b.serversHealth...),
 	}
 }
 
@@ -3284,7 +3290,7 @@ func main() {
 	}
 
 	go bot.pollerLoop()
-	go bot.startBetaSentinel()
+	go bot.startMultiServerSentinel()
 	bot.restorePendingBetaDeploy()
 	for i := 1; i <= conc; i++ {
 		go bot.workerLoop(i)
@@ -3631,11 +3637,57 @@ func main() {
 		writeJSON(w, 200, bot.buildDailyDigest(day))
 	})
 	mux.HandleFunc("/api/beta-health", func(w http.ResponseWriter, r *http.Request) {
-		snap := bot.checkBetaHealthOnce()
+		cfg := bot.reloadConfig()
+		bot.checkAllServersHealthOnce(cfg)
 		bot.mu.Lock()
-		bot.betaHealth = &snap
+		snap := bot.betaHealth
 		bot.mu.Unlock()
-		writeJSON(w, 200, snap)
+		if snap != nil {
+			writeJSON(w, 200, snap)
+			return
+		}
+		writeJSON(w, 200, bot.checkBetaHealthOnce())
+	})
+	mux.HandleFunc("/api/servers-health", func(w http.ResponseWriter, r *http.Request) {
+		cfg := bot.reloadConfig()
+		snaps := bot.checkAllServersHealthOnce(cfg)
+		writeJSON(w, 200, map[string]any{"ok": true, "servers": snaps})
+	})
+	mux.HandleFunc("/api/server-logs", func(w http.ResponseWriter, r *http.Request) {
+		cfg := bot.reloadConfig()
+		id := strings.TrimSpace(r.URL.Query().Get("id"))
+		container := strings.TrimSpace(r.URL.Query().Get("container"))
+		lines := 100
+		if rawL := strings.TrimSpace(r.URL.Query().Get("lines")); rawL != "" {
+			if n, err := strconv.Atoi(rawL); err == nil && n > 0 {
+				lines = n
+			}
+		}
+		ok, txt := bot.fetchServerLogs(cfg, id, container, lines)
+		code := 200
+		if !ok {
+			code = 500
+		}
+		writeJSON(w, code, map[string]any{"ok": ok, "logs": txt})
+	})
+	mux.HandleFunc("/api/ssh-hosts", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, 200, map[string]any{"ok": true, "hosts": listSSHConfigHosts()})
+	})
+	mux.HandleFunc("/api/server-discover", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeJSON(w, 405, map[string]any{"ok": false})
+			return
+		}
+		var req struct {
+			SSHHost string `json:"ssh_host"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		ok, containers, msg := bot.discoverServerContainers(req.SSHHost)
+		code := 200
+		if !ok {
+			code = 500
+		}
+		writeJSON(w, code, map[string]any{"ok": ok, "containers": containers, "message": msg})
 	})
 	mux.HandleFunc("/api/beta-rollback", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
@@ -3862,6 +3914,8 @@ func main() {
 				"beta_debounce_minutes": bot.effectiveBetaDebounceMin(cfg),
 				"db_migration_mode":     bot.effectiveDBMigrationMode(cfg),
 				"db_migration_script":   bot.effectiveDBMigrationScript(cfg),
+				"servers":               bot.effectiveServers(cfg),
+				"ssh_hosts":             listSSHConfigHosts(),
 				"config_path":           bot.configPath,
 			})
 		case http.MethodPost:
@@ -3888,8 +3942,9 @@ func main() {
 				BetaDeployMode      *string            `json:"beta_deploy_mode"`
 				BetaDeployScript    *string            `json:"beta_deploy_script"`
 				BetaDebounceMinutes *int               `json:"beta_debounce_minutes"`
-				DBMigrationMode     *string            `json:"db_migration_mode"`
-				DBMigrationScript   *string            `json:"db_migration_script"`
+				DBMigrationMode     *string               `json:"db_migration_mode"`
+				DBMigrationScript   *string               `json:"db_migration_script"`
+				Servers             *[]ServerTargetConfig `json:"servers"`
 			}
 			if err := json.NewDecoder(r.Body).Decode(&patch); err != nil {
 				writeJSON(w, 400, map[string]any{"ok": false, "message": "JSON 解析失败"})
@@ -3991,6 +4046,11 @@ func main() {
 			if patch.DBMigrationScript != nil {
 				cfg.DBMigrationScript = strings.TrimSpace(*patch.DBMigrationScript)
 			}
+			serversChanged := false
+			if patch.Servers != nil {
+				cfg.Servers = *patch.Servers
+				serversChanged = true
+			}
 			bot.mu.Lock()
 			bot.cfg = cfg
 			if appAuthChanged {
@@ -3998,6 +4058,12 @@ func main() {
 			}
 			writeJSONAtomic(bot.configPath, cfg)
 			bot.mu.Unlock()
+			if serversChanged {
+				select {
+				case bot.wakeServerProbe <- struct{}{}:
+				default:
+				}
+			}
 			bot.log("⚙️ 已保存新设置（实时生效）")
 			writeJSON(w, 200, map[string]any{"ok": true, "message": "设置已保存"})
 		default:

@@ -72,7 +72,7 @@ echo "==> Building Go daemon (koklam-pr-botd)..."
 
 echo "==> Building SwiftUI menu bar app (KoKLamPRBot)..."
 swiftc -O -parse-as-library -framework SwiftUI -framework AppKit -framework UserNotifications \
-  "$ROOT_DIR/app/KoKLamPRBot.swift" \
+  "$ROOT_DIR"/app/*.swift \
   -o "$APP_DIR/Contents/MacOS/KoKLamPRBot"
 
 codesign --force --deep --sign - "$APP_DIR" 2>/dev/null || true

@@ -9,6 +9,46 @@ import (
 	"time"
 )
 
+func isBotGeneratedComment(c GHComment) bool {
+	login := strings.ToLower(strings.TrimSpace(c.Author.Login))
+	if login == "koklam-pr-bot" || strings.HasSuffix(login, "[bot]") {
+		return true
+	}
+	if strings.Contains(c.Body, "<!-- codex-cli-review-") ||
+		strings.Contains(c.Body, "<!-- beta-db-migration-plugin-") ||
+		strings.Contains(c.Body, "<!-- dep-auto-resume") ||
+		strings.Contains(c.Body, botHeader) {
+		return true
+	}
+	return false
+}
+
+// computeAutoMergeGateKey returns a stable key that changes ONLY on a new commit, PR body edit,
+// or a new non-bot comment (never on bot comments, preventing self-triggering retry loops).
+// It also reports whether a migration plugin failure marker for this sha8 was already posted
+// after the latest non-bot comment (avoiding re-running broken migrations across daemon restarts).
+func computeAutoMergeGateKey(sha8 string, pr GHPR) (string, bool) {
+	humanCount := 0
+	lastHumanID := ""
+	lastHumanIdx := -1
+	lastMigFailIdx := -1
+	failMarker := "<!-- beta-db-migration-plugin-failed:" + strings.ToLower(strings.TrimSpace(sha8)) + " -->"
+	for i, c := range pr.Comments {
+		if strings.Contains(strings.ToLower(c.Body), failMarker) {
+			lastMigFailIdx = i
+		}
+		if isBotGeneratedComment(c) {
+			continue
+		}
+		humanCount++
+		lastHumanID = c.ID
+		lastHumanIdx = i
+	}
+	gateKey := fmt.Sprintf("%s|hc:%d|hid:%s|b:%d", sha8, humanCount, lastHumanID, len(pr.Body))
+	failedAfterHuman := lastMigFailIdx >= 0 && lastMigFailIdx > lastHumanIdx
+	return gateKey, failedAfterHuman
+}
+
 func (b *Bot) enqueueJob(job reviewJob) bool {
 	sha8 := shaPrefix(job.PR.HeadRefOid)
 	b.mu.Lock()
@@ -206,12 +246,12 @@ func (b *Bot) scanOnce() int {
 			// Auto-merge PRs that ALREADY passed review at current SHA (e.g. converted from Draft->Ready,
 			// edited PR description to add migration marker, or posted BETA_DBX_MIGRATION_VERIFIED comment)
 			if pendingMergeSha == "" && boolDefault(cfg.AutoMerge, true) && sha8 != "" && !pr.IsDraft && !noMergeRe.MatchString(pr.Body+"\n"+pr.Title) {
-				gateKey := fmt.Sprintf("%s|c:%d|b:%d", sha8, len(pr.Comments), len(pr.Body))
+				gateKey, failedAfterHuman := computeAutoMergeGateKey(sha8, pr)
 				b.mu.Lock()
 				if b.lastAutoMergeTry == nil {
 					b.lastAutoMergeTry = map[string]string{}
 				}
-				alreadyTried := b.lastAutoMergeTry[prKey] == gateKey
+				alreadyTried := b.lastAutoMergeTry[prKey] == gateKey || failedAfterHuman
 				isRunning := false
 				for _, act := range b.activeTasks {
 					if strings.EqualFold(act.Repo, repo) && act.Number == pr.Number {

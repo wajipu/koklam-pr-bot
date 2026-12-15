@@ -282,6 +282,8 @@ func (b *Bot) runMigrationPluginGate(cfg Config, gh, repo string, pr GHPR, cb fu
 	}
 
 	// Always allow manual DBX verified comment as an escape hatch / compatibility path
+	alreadyPostedFailMarker := false
+	failMarkerLower := "<!-- beta-db-migration-plugin-failed:" + strings.ToLower(shaPrefix(pr.HeadRefOid)) + " -->"
 	ctxC, cancelC := context.WithTimeout(context.Background(), 30*time.Second)
 	cOut, cErrOut, cErr := runCmd(ctxC, "", "", gh, "api", "--paginate", fmt.Sprintf("repos/%s/issues/%d/comments", repo, pr.Number))
 	cancelC()
@@ -291,6 +293,12 @@ func (b *Bot) runMigrationPluginGate(cfg Config, gh, repo string, pr GHPR, cb fu
 		_ = json.Unmarshal([]byte(cNorm), &comments)
 		if hasManualDBXVerifiedComment(comments, pr.HeadRefOid) {
 			return true, "已命中人工 BETA_DBX_MIGRATION_VERIFIED 确认评论", false
+		}
+		for _, c := range comments {
+			if strings.Contains(strings.ToLower(c.Body), failMarkerLower) {
+				alreadyPostedFailMarker = true
+				break
+			}
 		}
 	} else {
 		b.log(fmt.Sprintf("⚠️ %s#%d 拉取评论失败（忽略继续走插件检查）: %s", shortRepoName(repo), pr.Number, truncate(strings.TrimSpace(cErrOut), 100)))
@@ -476,7 +484,10 @@ func (b *Bot) runMigrationPluginGate(cfg Config, gh, repo string, pr GHPR, cb fu
 	if runErr != nil {
 		b.dbMigrationMu.Unlock()
 		b.setMigrationApproved(repo, pr.Number, sha8, false)
-		errTail := lastNonEmptyLines(stderrRun+"\n"+stdout, 10)
+		errTail := lastNonEmptyLines(stderrRun, 8)
+		if errTail == "" {
+			errTail = lastNonEmptyLines(stdout, 8)
+		}
 		if errTail == "" {
 			errTail = runErr.Error()
 		}
@@ -492,10 +503,12 @@ func (b *Bot) runMigrationPluginGate(cfg Config, gh, repo string, pr GHPR, cb fu
 			Number:  pr.Number,
 			URL:     pr.URL,
 		})
-		// Post failure detail on GitHub PR so Agent / developer can immediately fix SQL
-		failBody := fmt.Sprintf("❌ **Beta 数据库迁移/审计插件执行失败**（`%s` · 耗时 %ds）\n\n```text\n%s\n```\n\n请修复 SQL 并重新推送，中枢将在下次过审后自动重试。\n<!-- beta-db-migration-plugin-failed:%s -->",
-			sha8, elapsedSec, truncate(strings.TrimSpace(stderrRun+"\n"+stdout), 1800), sha8)
-		_, _ = b.postPRComment(cfg, gh, repo, pr.Number, failBody)
+		// Post failure detail on GitHub PR once per HEAD SHA (avoid duplicate spam comments)
+		if !alreadyPostedFailMarker {
+			failBody := fmt.Sprintf("❌ **Beta 数据库迁移/审计插件执行失败**（`%s` · 耗时 %ds）\n\n```text\n%s\n```\n\n请修复 SQL 并重新推送，中枢将在下次过审后自动重试。\n<!-- beta-db-migration-plugin-failed:%s -->",
+				sha8, elapsedSec, truncate(strings.TrimSpace(stderrRun+"\n"+stdout), 1800), sha8)
+			_, _ = b.postPRComment(cfg, gh, repo, pr.Number, failBody)
+		}
 		return false, errSummary, false
 	}
 

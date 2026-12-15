@@ -78,3 +78,45 @@ func TestClassifyMigrationSQL(t *testing.T) {
 		})
 	}
 }
+
+func TestComputeAutoMergeGateKeyIgnoresBotComments(t *testing.T) {
+	pr := GHPR{
+		Body: "some body",
+		Comments: []GHComment{
+			{ID: "c1", Author: GHCommentAuthor{Login: "wajipu"}, Body: "initial note"},
+			{ID: "c2", Author: GHCommentAuthor{Login: "koklam-pr-bot"}, Body: "✅ PASS <!-- codex-cli-review-auto:5b141e4f -->"},
+		},
+	}
+	k1, fail1 := computeAutoMergeGateKey("5b141e4f", pr)
+	if fail1 {
+		t.Fatalf("expected failedAfterHuman=false before failure comment")
+	}
+
+	// Bot posts a migration failure comment -> gateKey MUST NOT change, and failedAfterHuman MUST be true
+	pr.Comments = append(pr.Comments, GHComment{
+		ID:     "c3",
+		Author: GHCommentAuthor{Login: "koklam-pr-bot"},
+		Body:   "❌ failed\n<!-- beta-db-migration-plugin-failed:5b141e4f -->",
+	})
+	k2, fail2 := computeAutoMergeGateKey("5b141e4f", pr)
+	if k1 != k2 {
+		t.Fatalf("bot comment changed gateKey: %s -> %s", k1, k2)
+	}
+	if !fail2 {
+		t.Fatalf("expected failedAfterHuman=true after bot failure comment")
+	}
+
+	// Human posts a new verification comment -> gateKey MUST change and failedAfterHuman MUST reset to false
+	pr.Comments = append(pr.Comments, GHComment{
+		ID:     "c4",
+		Author: GHCommentAuthor{Login: "wajipu"},
+		Body:   "BETA_DBX_MIGRATION_VERIFIED: 5b141e4f",
+	})
+	k3, fail3 := computeAutoMergeGateKey("5b141e4f", pr)
+	if k3 == k2 {
+		t.Fatalf("human comment did not change gateKey: %s", k3)
+	}
+	if fail3 {
+		t.Fatalf("expected failedAfterHuman=false after newer human comment")
+	}
+}

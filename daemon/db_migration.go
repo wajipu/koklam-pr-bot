@@ -283,7 +283,10 @@ func (b *Bot) runMigrationPluginGate(cfg Config, gh, repo string, pr GHPR, cb fu
 
 	// Always allow manual DBX verified comment as an escape hatch / compatibility path
 	alreadyPostedFailMarker := false
-	failMarkerLower := "<!-- beta-db-migration-plugin-failed:" + strings.ToLower(shaPrefix(pr.HeadRefOid)) + " -->"
+	alreadyPostedPendingMarker := false
+	shaPrefixLower := strings.ToLower(shaPrefix(pr.HeadRefOid))
+	failMarkerLower := "<!-- beta-db-migration-plugin-failed:" + shaPrefixLower + " -->"
+	pendingMarkerLower := "<!-- beta-db-migration-plugin-pending:" + shaPrefixLower + " -->"
 	ctxC, cancelC := context.WithTimeout(context.Background(), 30*time.Second)
 	cOut, cErrOut, cErr := runCmd(ctxC, "", "", gh, "api", "--paginate", fmt.Sprintf("repos/%s/issues/%d/comments", repo, pr.Number))
 	cancelC()
@@ -295,9 +298,12 @@ func (b *Bot) runMigrationPluginGate(cfg Config, gh, repo string, pr GHPR, cb fu
 			return true, "已命中人工 BETA_DBX_MIGRATION_VERIFIED 确认评论", false
 		}
 		for _, c := range comments {
-			if strings.Contains(strings.ToLower(c.Body), failMarkerLower) {
+			lowBody := strings.ToLower(c.Body)
+			if strings.Contains(lowBody, failMarkerLower) {
 				alreadyPostedFailMarker = true
-				break
+			}
+			if strings.Contains(lowBody, pendingMarkerLower) {
+				alreadyPostedPendingMarker = true
 			}
 		}
 	} else {
@@ -436,6 +442,11 @@ func (b *Bot) runMigrationPluginGate(cfg Config, gh, repo string, pr GHPR, cb fu
 			}
 		}
 		b.addDecision(repo, pr, "db_migration", q, ctxSB.String(), nil)
+		if !alreadyPostedPendingMarker {
+			pendBody := fmt.Sprintf("⏸️ **Beta 数据库迁移门禁暂停等待人工审批**（`%s`）\n\n%s\n\n```text\n%s\n```\n\n请在桌面端 **KoKLam PR Bot** 面板点击 **「🗄️ 批准执行迁移并合并」**（或在手动完成 Beta DBX 迁移与审计后发表 `BETA_DBX_MIGRATION_VERIFIED: %s`）。\n<!-- beta-db-migration-plugin-pending:%s -->",
+				sha8, q, strings.TrimSpace(ctxSB.String()), sha8, sha8)
+			_, _ = b.postPRComment(cfg, gh, repo, pr.Number, pendBody)
+		}
 		b.appendEvent(TimelineEvent{
 			Kind:    "decision",
 			Actor:   "Beta DB",

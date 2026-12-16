@@ -100,6 +100,7 @@ func (b *Bot) scanOnce() int {
 
 	b.log(fmt.Sprintf("开始扫描 %d 个仓库的 Open PR...", len(cfg.Repos)))
 	foundPRs := make([]OpenPR, 0, 16)
+	scannedOKRepos := make(map[string]bool, len(cfg.Repos))
 	added := 0
 
 	for _, repo := range cfg.Repos {
@@ -117,6 +118,7 @@ func (b *Bot) scanOnce() int {
 		if err := json.Unmarshal([]byte(stdout), &prs); err != nil {
 			continue
 		}
+		scannedOKRepos[strings.ToLower(repo)] = true
 
 		for _, pr := range prs {
 			skip := false
@@ -363,6 +365,13 @@ func (b *Bot) scanOnce() int {
 		openSet[fmt.Sprintf("%s#%d", p.Repo, p.Number)] = true
 	}
 	b.mu.Lock()
+	// Keep previously cached openPRs for any repo whose scan failed due to transient network error
+	for _, prev := range b.openPRs {
+		if !scannedOKRepos[strings.ToLower(prev.Repo)] {
+			foundPRs = append(foundPRs, prev)
+			openSet[fmt.Sprintf("%s#%d", prev.Repo, prev.Number)] = true
+		}
+	}
 	b.openPRs = foundPRs
 	b.lastScanAt = &nowStr
 	b.scanning = false
@@ -370,7 +379,8 @@ func (b *Bot) scanOnce() int {
 		kept := b.state.PendingDecisions[:0]
 		pruned := 0
 		for _, d := range b.state.PendingDecisions {
-			if openSet[fmt.Sprintf("%s#%d", d.Repo, d.Number)] {
+			// NEVER prune pending decisions for a repo that failed to scan this round
+			if !scannedOKRepos[strings.ToLower(d.Repo)] || openSet[fmt.Sprintf("%s#%d", d.Repo, d.Number)] {
 				kept = append(kept, d)
 			} else {
 				pruned++

@@ -242,15 +242,34 @@ func (b *Bot) runLocalCheck(cfg Config, repo string, pr GHPR, onProgress func(st
 	}
 
 	report("拉取 PR 到临时隔离 worktree...")
+	prRef := fmt.Sprintf("refs/koklam-pr-bot/ci-pr-%d", pr.Number)
+	baseFetchSpec := fmt.Sprintf("+refs/heads/%s:refs/remotes/origin/%s", baseRef, baseRef)
+	prFetchSpec := fmt.Sprintf("+refs/pull/%d/head:%s", pr.Number, prRef)
 	ctxF, cancelF := context.WithTimeout(context.Background(), 90*time.Second)
-	_, fErrOut, fErr := runCmd(ctxF, repoDir, "", gitBin, "fetch", "origin", baseRef, fmt.Sprintf("pull/%d/head", pr.Number))
+	_, fErrOut, fErr := runCmd(ctxF, repoDir, "", gitBin, "fetch", "--no-tags", "origin", baseFetchSpec, prFetchSpec)
 	cancelF()
 	if fErr != nil {
 		return false, "本地拉取 PR 分支失败: " + truncate(strings.TrimSpace(fErrOut), 140)
 	}
+	defer func() {
+		ctxD, cancelD := context.WithTimeout(context.Background(), 10*time.Second)
+		_, _, _ = runCmd(ctxD, repoDir, "", gitBin, "update-ref", "-d", prRef)
+		cancelD()
+	}()
+
+	checkoutRef := prRef
+	if oid := strings.TrimSpace(pr.HeadRefOid); oid != "" {
+		// Prefer exact expected PR HEAD commit if fetched, ensuring we never test a stale commit
+		ctxV, cancelV := context.WithTimeout(context.Background(), 10*time.Second)
+		_, _, vErr := runCmd(ctxV, repoDir, "", gitBin, "cat-file", "-e", oid+"^{commit}")
+		cancelV()
+		if vErr == nil {
+			checkoutRef = oid
+		}
+	}
 
 	ctxAdd, cancelAdd := context.WithTimeout(context.Background(), 60*time.Second)
-	_, addErrOut, addErr := runCmd(ctxAdd, repoDir, "", gitBin, "worktree", "add", "--detach", tmpWT, "FETCH_HEAD")
+	_, addErrOut, addErr := runCmd(ctxAdd, repoDir, "", gitBin, "worktree", "add", "--detach", tmpWT, checkoutRef)
 	cancelAdd()
 	if addErr != nil {
 		return false, "创建本地 CI 临时 worktree 失败: " + truncate(strings.TrimSpace(addErrOut), 140)
@@ -450,14 +469,32 @@ func (b *Bot) fetchLocalPRDiff(cfg Config, repo string, pr GHPR) (string, error)
 		baseRef = "develop"
 	}
 
+	prRef := fmt.Sprintf("refs/koklam-pr-bot/diff-pr-%d", pr.Number)
+	baseFetchSpec := fmt.Sprintf("+refs/heads/%s:refs/remotes/origin/%s", baseRef, baseRef)
+	prFetchSpec := fmt.Sprintf("+refs/pull/%d/head:%s", pr.Number, prRef)
 	ctxF, cancelF := context.WithTimeout(context.Background(), 90*time.Second)
-	_, errOut, err := runCmd(ctxF, repoDir, "", gitBin, "fetch", "origin", baseRef, fmt.Sprintf("pull/%d/head", pr.Number), "--quiet")
+	_, errOut, err := runCmd(ctxF, repoDir, "", gitBin, "fetch", "--no-tags", "--quiet", "origin", baseFetchSpec, prFetchSpec)
 	cancelF()
 	if err != nil {
 		return "", fmt.Errorf("本地 git fetch 失败: %s", truncate(strings.TrimSpace(errOut), 140))
 	}
+	defer func() {
+		ctxD, cancelD := context.WithTimeout(context.Background(), 10*time.Second)
+		_, _, _ = runCmd(ctxD, repoDir, "", gitBin, "update-ref", "-d", prRef)
+		cancelD()
+	}()
 
-	diffRange := "origin/" + baseRef + "...FETCH_HEAD"
+	targetRef := prRef
+	if oid := strings.TrimSpace(pr.HeadRefOid); oid != "" {
+		ctxV, cancelV := context.WithTimeout(context.Background(), 10*time.Second)
+		_, _, vErr := runCmd(ctxV, repoDir, "", gitBin, "cat-file", "-e", oid+"^{commit}")
+		cancelV()
+		if vErr == nil {
+			targetRef = oid
+		}
+	}
+
+	diffRange := "origin/" + baseRef + "..." + targetRef
 	ctxS, cancelS := context.WithTimeout(context.Background(), 30*time.Second)
 	statOut, _, _ := runCmd(ctxS, repoDir, "", gitBin, "diff", "--stat", diffRange)
 	cancelS()

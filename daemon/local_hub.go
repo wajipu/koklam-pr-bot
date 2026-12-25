@@ -224,7 +224,12 @@ func (b *Bot) runLocalCheck(cfg Config, repo string, pr GHPR, onProgress func(st
 	short := shortRepoName(repo)
 	tmpWT := filepath.Join(os.TempDir(), fmt.Sprintf("koklam-pr-bot-ci-%s-%d-%d", short, pr.Number, time.Now().UnixMilli()))
 
+	worktreeCreated := false
 	defer func() {
+		if !worktreeCreated {
+			_ = os.RemoveAll(tmpWT)
+			return
+		}
 		report("清理临时 worktree 与构建缓存...")
 		ctxRm, cancelRm := context.WithTimeout(context.Background(), 30*time.Second)
 		_, _, _ = runCmd(ctxRm, repoDir, "", gitBin, "worktree", "remove", "--force", tmpWT)
@@ -247,9 +252,10 @@ func (b *Bot) runLocalCheck(cfg Config, repo string, pr GHPR, onProgress func(st
 	prFetchSpec := fmt.Sprintf("+refs/pull/%d/head:%s", pr.Number, prRef)
 	ctxF, cancelF := context.WithTimeout(context.Background(), 90*time.Second)
 	_, fErrOut, fErr := runCmd(ctxF, repoDir, "", gitBin, "fetch", "--no-tags", "origin", baseFetchSpec, prFetchSpec)
+	fCtxErr := ctxF.Err()
 	cancelF()
 	if fErr != nil {
-		return false, "本地拉取 PR 分支失败: " + truncate(strings.TrimSpace(fErrOut), 140)
+		return false, "本地拉取 PR 分支失败: " + cmdFailureDetail(fErrOut, fErr, fCtxErr, 90)
 	}
 	defer func() {
 		ctxD, cancelD := context.WithTimeout(context.Background(), 10*time.Second)
@@ -270,10 +276,12 @@ func (b *Bot) runLocalCheck(cfg Config, repo string, pr GHPR, onProgress func(st
 
 	ctxAdd, cancelAdd := context.WithTimeout(context.Background(), 60*time.Second)
 	_, addErrOut, addErr := runCmd(ctxAdd, repoDir, "", gitBin, "worktree", "add", "--detach", tmpWT, checkoutRef)
+	addCtxErr := ctxAdd.Err()
 	cancelAdd()
 	if addErr != nil {
-		return false, "创建本地 CI 临时 worktree 失败: " + truncate(strings.TrimSpace(addErrOut), 140)
+		return false, "创建本地 CI 临时 worktree 失败: " + cmdFailureDetail(addErrOut, addErr, addCtxErr, 60)
 	}
+	worktreeCreated = true
 
 	// Check changed files vs origin/<baseRef>; skip heavy build if all files are pure docs/SQL/workflow
 	ctxDiff, cancelDiff := context.WithTimeout(context.Background(), 30*time.Second)
@@ -300,6 +308,31 @@ func (b *Bot) runLocalCheck(cfg Config, repo string, pr GHPR, onProgress func(st
 	}
 
 	if isJava {
+		// Modules that may be migrated in-place from Maven to Go (detected via go.mod)
+		type hybridModule struct {
+			relPath string
+			label   string
+		}
+		candidates := []hybridModule{
+			{relPath: "ruoyi-modules/ruoyi-ai-mcp", label: "AI MCP"},
+			{relPath: "ruoyi-extend/ruoyi-edge-gateway", label: "Edge RPC 网关"},
+		}
+		mavenModuleList := []string{"ruoyi-admin"}
+		var goModules []hybridModule
+		for _, m := range candidates {
+			modDir := filepath.Join(tmpWT, m.relPath)
+			_, goModErr := os.Stat(filepath.Join(modDir, "go.mod"))
+			if goModErr == nil {
+				goModules = append(goModules, m)
+			} else if os.IsNotExist(goModErr) {
+				if _, pomErr := os.Stat(filepath.Join(modDir, "pom.xml")); pomErr == nil {
+					mavenModuleList = append(mavenModuleList, m.relPath)
+				}
+			} else {
+				return false, fmt.Sprintf("读取 %s go.mod 失败：%s", m.label, goModErr.Error())
+			}
+		}
+		mavenProjects := strings.Join(mavenModuleList, ",")
 		mvnBin := findBin("", "mvn", []string{"/opt/homebrew/bin/mvn", "/usr/local/bin/mvn"})
 		var extraEnv []string
 		if jdk17 := findJDK17Home(); jdk17 != "" {
@@ -317,11 +350,25 @@ func (b *Bot) runLocalCheck(cfg Config, repo string, pr GHPR, onProgress func(st
 		report(fmt.Sprintf("test-compile 通过（%ds），正在打包部署模块...", int(time.Since(startAt).Seconds())))
 		ctxM2, cancelM2 := context.WithTimeout(context.Background(), 8*time.Minute)
 		out2, err2Out, err2 := runCmdWithEnv(ctxM2, tmpWT, extraEnv, mvnBin, "-B", "-ntp", "-T", "1C",
-			"-pl", "ruoyi-admin,ruoyi-modules/ruoyi-ai-mcp,ruoyi-extend/ruoyi-edge-gateway", "-am", "package", "-DskipTests")
+			"-pl", mavenProjects, "-am", "package", "-DskipTests")
 		cancelM2()
 		if err2 != nil {
 			tail := lastNonEmptyLines(out2+"\n"+err2Out, 8)
 			return false, "本机 Maven package 失败：" + truncate(tail, 260)
+		}
+		if len(goModules) > 0 {
+			var labels []string
+			for _, m := range goModules {
+				b.log(fmt.Sprintf("🔨 [%s#%d] 启动 %s Go build/vet/test 检查...", short, pr.Number, m.label))
+				if failure := runLocalGoCheck(filepath.Join(tmpWT, m.relPath), startAt, report); failure != "" {
+					return false, fmt.Sprintf("%s：%s", m.label, failure)
+				}
+				labels = append(labels, m.label)
+			}
+			sec := int(time.Since(startAt).Seconds())
+			msg := fmt.Sprintf("本机 Maven 与 %s Go 检查通过（%ds）", strings.Join(labels, " / "), sec)
+			b.log(fmt.Sprintf("✅ [%s#%d] %s", short, pr.Number, msg))
+			return true, msg
 		}
 		sec := int(time.Since(startAt).Seconds())
 		b.log(fmt.Sprintf("✅ [%s#%d] 本机 Maven 编译打包通过（%ds，已清理临时 worktree 与 target 缓存）", short, pr.Number, sec))
@@ -329,21 +376,41 @@ func (b *Bot) runLocalCheck(cfg Config, repo string, pr GHPR, onProgress func(st
 	}
 
 	// Go check for local-server-ddd
-	goBin := findBin("", "go", []string{"/opt/homebrew/bin/go", "/usr/local/go/bin/go"})
 	b.log(fmt.Sprintf("🔨 [%s#%d] 启动本机 Go build/vet/test 检查...", short, pr.Number))
-	ctxG, cancelG := context.WithTimeout(context.Background(), 5*time.Minute)
-	defer cancelG()
-	for _, sub := range [][]string{{"build", "./..."}, {"vet", "./..."}, {"test", "./..."}} {
-		report(fmt.Sprintf("本机运行 go %s ./...（已用 %ds）", sub[0], int(time.Since(startAt).Seconds())))
-		outG, errGOut, errG := runCmd(ctxG, tmpWT, "", goBin, sub...)
-		if errG != nil {
-			tail := lastNonEmptyLines(outG+"\n"+errGOut, 8)
-			return false, fmt.Sprintf("本机 go %s 失败：%s", sub[0], truncate(tail, 260))
-		}
+	if failure := runLocalGoCheck(tmpWT, startAt, report); failure != "" {
+		return false, failure
 	}
 	sec := int(time.Since(startAt).Seconds())
 	b.log(fmt.Sprintf("✅ [%s#%d] 本机 Go build/vet/test 通过（%ds，已清理临时 worktree）", short, pr.Number, sec))
 	return true, fmt.Sprintf("本机 Go 编译与测试通过（%ds）", sec)
+}
+
+func runLocalGoCheck(dir string, startAt time.Time, report func(string)) string {
+	goBin := findBin("", "go", []string{"/opt/homebrew/bin/go", "/usr/local/go/bin/go"})
+	ctxG, cancelG := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancelG()
+	for _, sub := range [][]string{{"build", "./..."}, {"vet", "./..."}, {"test", "./..."}} {
+		report(fmt.Sprintf("本机运行 go %s ./...（已用 %ds）", sub[0], int(time.Since(startAt).Seconds())))
+		outG, errGOut, errG := runCmd(ctxG, dir, "", goBin, sub...)
+		if errG != nil {
+			tail := lastNonEmptyLines(outG+"\n"+errGOut, 8)
+			return fmt.Sprintf("本机 go %s 失败：%s", sub[0], truncate(tail, 260))
+		}
+	}
+	return ""
+}
+
+func cmdFailureDetail(errOut string, err error, ctxErr error, timeoutSec int) string {
+	if s := strings.TrimSpace(errOut); s != "" {
+		return truncate(s, 180)
+	}
+	if ctxErr == context.DeadlineExceeded {
+		return fmt.Sprintf("执行超时（%ds），请检查网络代理或 macOS「文稿」文件夹访问权限弹窗", timeoutSec)
+	}
+	if err != nil {
+		return truncate(err.Error(), 180)
+	}
+	return "未知错误"
 }
 
 func lastNonEmptyLines(s string, maxLines int) string {

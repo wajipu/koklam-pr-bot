@@ -75,6 +75,17 @@ swiftc -O -parse-as-library -framework SwiftUI -framework AppKit -framework User
   "$ROOT_DIR"/app/*.swift \
   -o "$APP_DIR/Contents/MacOS/KoKLamPRBot"
 
-codesign --force --deep --sign - "$APP_DIR" 2>/dev/null || true
+SIGN_ID="${SIGN_IDENTITY:-}"
+if [[ -z "$SIGN_ID" ]]; then
+  SIGN_ID="$(security find-identity -v -p codesigning 2>/dev/null | awk -F'"' '/Apple Development:/ {print $2; exit}')"
+fi
+if [[ -n "$SIGN_ID" ]]; then
+  echo "==> Signing with stable Apple Development identity: $SIGN_ID"
+  codesign --force --timestamp=none --sign "$SIGN_ID" --identifier "com.wajipu.koklam-pr-bot.daemon" "$APP_DIR/Contents/MacOS/koklam-pr-botd"
+  codesign --force --timestamp=none --sign "$SIGN_ID" --identifier "com.wajipu.koklam-pr-bot" "$APP_DIR"
+else
+  echo "==> Warning: No Apple Development identity found; falling back to ad-hoc signing (TCC permissions reset on rebuild)"
+  codesign --force --deep --sign - "$APP_DIR" 2>/dev/null || true
+fi
 ls -lh "$APP_DIR/Contents/MacOS/"
 echo "Built: $APP_DIR (v$VERSION)"

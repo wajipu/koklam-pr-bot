@@ -400,6 +400,41 @@ func runLocalGoCheck(dir string, startAt time.Time, report func(string)) string 
 	return ""
 }
 
+func (b *Bot) checkPRMergeConflict(gh, repo string, pr GHPR) (bool, string) {
+	base := strings.TrimSpace(pr.BaseRefName)
+	if base == "" {
+		base = "develop"
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	out, _, err := runCmd(ctx, "", "", gh, "pr", "view", strconv.Itoa(pr.Number), "--repo", repo, "--json", "mergeable")
+	cancel()
+	if err != nil {
+		return false, base
+	}
+	var res struct {
+		Mergeable string `json:"mergeable"`
+	}
+	if json.Unmarshal([]byte(out), &res) == nil && strings.EqualFold(res.Mergeable, "CONFLICTING") {
+		return true, base
+	}
+	return false, base
+}
+
+func (b *Bot) recordMergeFailureDecision(repo string, pr GHPR, rawErr string, sessPtr *string) {
+	base := strings.TrimSpace(pr.BaseRefName)
+	if base == "" {
+		base = "develop"
+	}
+	low := strings.ToLower(rawErr)
+	if strings.Contains(low, "merge conflict") || strings.Contains(low, "not mergeable") || strings.Contains(low, "cannot be cleanly created") {
+		q := fmt.Sprintf("⚠️ 与目标分支 %s 存在合并冲突，需先合并/rebase 最新 %s 解决冲突后推送", base, base)
+		b.addDecision(repo, pr, "merge_conflict", q, q+"\n\n原始报错："+truncate(rawErr, 300), sessPtr)
+		return
+	}
+	q := "⚠️ 自动合并失败：" + truncate(rawErr, 180)
+	b.addDecision(repo, pr, "merge_failed", q, q, sessPtr)
+}
+
 func cmdFailureDetail(errOut string, err error, ctxErr error, timeoutSec int) string {
 	if s := strings.TrimSpace(errOut); s != "" {
 		return truncate(s, 180)
@@ -634,6 +669,14 @@ func (b *Bot) tryMergeAlreadyPassedPR(cfg Config, gh, repo string, pr GHPR, sha8
 		b.mu.Unlock()
 	}()
 
+	// Fast pre-check: if GitHub already marks the PR CONFLICTING, avoid wasting minutes on local Maven/Go CI
+	if conflict, base := b.checkPRMergeConflict(gh, repo, pr); conflict {
+		msg := fmt.Sprintf("⚠️ 与目标分支 %s 存在合并冲突，需先合并/rebase 最新 %s 解决冲突后推送", base, base)
+		b.log(fmt.Sprintf("⚠️ %s#%d %s", short, pr.Number, msg))
+		b.addDecision(repo, pr, "merge_conflict", msg, msg, nil)
+		return
+	}
+
 	okGate, gateMsg := b.runPreMergeGates(cfg, gh, repo, pr, func(msg string) {
 		b.mu.Lock()
 		if cur, ok := b.activeTasks[taskKey]; ok {
@@ -649,6 +692,8 @@ func (b *Bot) tryMergeAlreadyPassedPR(cfg Config, gh, repo string, pr GHPR, sha8
 		b.log(fmt.Sprintf("🛑 %s#%d 本机门禁未通过，暂不合并：%s", short, pr.Number, gateMsg))
 		return
 	}
+	// Pre-merge gates passed; clear any stale local_ci_failed / migration card from earlier failures
+	b.clearDecisionsForPR(repo, pr.Number)
 
 	b.mu.Lock()
 	if cur, ok := b.activeTasks[taskKey]; ok && len(cur.Steps) >= 2 {
@@ -669,8 +714,10 @@ func (b *Bot) tryMergeAlreadyPassedPR(cfg Config, gh, repo string, pr GHPR, sha8
 	_, stderr, errM := runCmd(ctxM, "", "", gh, "pr", "merge", strconv.Itoa(pr.Number), "--repo", repo, flag, "--delete-branch")
 	cancelM()
 	if errM != nil {
-		msg := "自动合并失败: " + truncate(strings.TrimSpace(stderr), 140)
+		rawErr := strings.TrimSpace(stderr)
+		msg := "自动合并失败: " + truncate(rawErr, 140)
 		b.log(fmt.Sprintf("⚠️ %s#%d %s", short, pr.Number, msg))
+		b.recordMergeFailureDecision(repo, pr, rawErr, nil)
 		notifyMac("⚠️ 自动合并失败", fmt.Sprintf("%s#%d", short, pr.Number), msg, "Basso")
 		return
 	}

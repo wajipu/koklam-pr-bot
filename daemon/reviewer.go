@@ -854,9 +854,11 @@ func (b *Bot) executeReview(workerID int, job reviewJob) {
 						b.scheduleCodeupSync(cfg, repo, pr.BaseRefName)
 						b.onPRMergedCascade(repo, pr.Number)
 					} else {
-						mergeNote = "自动合并失败: " + truncate(strings.TrimSpace(stderr), 140)
+						rawErr := strings.TrimSpace(stderr)
+						mergeNote = "自动合并失败: " + truncate(rawErr, 140)
 						finishStep("failed", mergeNote)
 						b.log(fmt.Sprintf("[Worker #%d] ⚠️ %s#%d %s", workerID, short, pr.Number, mergeNote))
+						b.recordMergeFailureDecision(repo, pr, rawErr, sessPtr)
 						notifyMac("⚠️ 自动合并失败", fmt.Sprintf("%s#%d", short, pr.Number), mergeNote, "Basso")
 					}
 				}

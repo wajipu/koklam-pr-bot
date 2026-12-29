@@ -73,10 +73,10 @@ struct MainStreamWindowView: View {
         }
         .preferredColorScheme(.dark)
         .frame(
-            minWidth: isPopover ? 560 : 680,
-            idealWidth: isPopover ? 580 : 860,
-            minHeight: isPopover ? 620 : 520,
-            idealHeight: isPopover ? 660 : 680
+            minWidth: isPopover ? 680 : 760,
+            idealWidth: isPopover ? 700 : 940,
+            minHeight: isPopover ? 620 : 540,
+            idealHeight: isPopover ? 660 : 700
         )
         .overlay(alignment: .top) {
             if let msg = store.toastMessage {
@@ -1334,61 +1334,73 @@ struct MainStreamWindowView: View {
 
             // Quick prompt chips + Beta sync countdown + today token usage
             HStack(spacing: 8) {
-                quickChip("open 都看下吧")
-                quickChip("🚀 部署 Beta")
-                Button {
-                    showReleaseDeploySheet = true
-                } label: {
-                    Text("🚀 发布生产")
-                        .font(.system(size: 10.5, weight: .medium))
-                        .foregroundStyle(.orange.opacity(0.92))
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 3.5)
-                        .background(Color.orange.opacity(0.12), in: Capsule())
-                        .overlay(Capsule().strokeBorder(Color.orange.opacity(0.35), lineWidth: 0.7))
-                }
-                .buttonStyle(.plain)
-                quickChip("📦 打包收银机")
-                if store.codeupSyncPendingSec > 0 {
-                    Button {
-                        selectedSegment = .running
-                        store.sendChat("同步 Beta")
-                    } label: {
-                        HStack(spacing: 4) {
-                            Circle().fill(Color.cyan).frame(width: 5.5, height: 5.5)
-                            Text("Beta \(formatDuration(store.codeupSyncPendingSec)) · 立即推")
-                                .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 7) {
+                        quickChip("open 都看下吧")
+                        quickChip("🚀 部署 Beta")
+                        Button {
+                            showReleaseDeploySheet = true
+                        } label: {
+                            Text("🚀 发布生产")
+                                .font(.system(size: 11, weight: .medium))
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                                .foregroundStyle(.orange.opacity(0.92))
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 4)
+                                .background(Color.orange.opacity(0.12), in: Capsule())
+                                .overlay(Capsule().strokeBorder(Color.orange.opacity(0.35), lineWidth: 0.7))
                         }
-                        .foregroundStyle(.cyan)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 3.5)
-                        .background(Color.cyan.opacity(0.14), in: Capsule())
-                        .overlay(Capsule().strokeBorder(Color.cyan.opacity(0.35), lineWidth: 0.7))
+                        .buttonStyle(.plain)
+                        quickChip("📦 打包收银机")
+                        if store.codeupSyncPendingSec > 0 {
+                            Button {
+                                selectedSegment = .running
+                                store.sendChat("同步 Beta")
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Circle().fill(Color.cyan).frame(width: 5.5, height: 5.5)
+                                    Text("Beta \(formatDuration(store.codeupSyncPendingSec)) · 立即推")
+                                        .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                                        .lineLimit(1)
+                                }
+                                .fixedSize(horizontal: true, vertical: false)
+                                .foregroundStyle(.cyan)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4)
+                                .background(Color.cyan.opacity(0.14), in: Capsule())
+                                .overlay(Capsule().strokeBorder(Color.cyan.opacity(0.35), lineWidth: 0.7))
+                            }
+                            .buttonStyle(.plain)
+                        } else if let firstDec = store.pendingDecisions.first, firstDec.reason != "db_migration" {
+                            Button {
+                                NSPasteboard.general.clearContents()
+                                NSPasteboard.general.setString(firstDec.fixPrompt(), forType: .string)
+                                store.showToast("📋 已复制 #\(firstDec.number) 修复指令，可直接粘贴给原会话")
+                            } label: {
+                                Text("📋 复制 #\(firstDec.number) 修复指令")
+                                    .font(.system(size: 11))
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
+                                    .foregroundStyle(.white.opacity(0.68))
+                                    .padding(.horizontal, 9)
+                                    .padding(.vertical, 4)
+                                    .background(Color.white.opacity(0.06), in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                        }
                     }
-                    .buttonStyle(.plain)
-                } else if let firstDec = store.pendingDecisions.first, firstDec.reason != "db_migration" {
-                    Button {
-                        NSPasteboard.general.clearContents()
-                        NSPasteboard.general.setString(firstDec.fixPrompt(), forType: .string)
-                        store.showToast("📋 已复制 #\(firstDec.number) 修复指令，可直接粘贴给原会话")
-                    } label: {
-                        Text("📋 复制 #\(firstDec.number) 修复指令")
-                            .font(.system(size: 10.5))
-                            .foregroundStyle(.white.opacity(0.65))
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 3.5)
-                            .background(Color.white.opacity(0.06), in: Capsule())
-                    }
-                    .buttonStyle(.plain)
+                    .padding(.vertical, 1)
                 }
-                Spacer()
                 if let today = store.todayUsage, today.netTokens > 0 {
                     Text("今日 \(formatTokens(today.netTokens))")
                         .font(.system(size: 10.5, design: .monospaced))
-                        .foregroundStyle(.white.opacity(0.4))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .foregroundStyle(.white.opacity(0.42))
                 }
             }
-            .frame(maxWidth: 780)
+            .frame(maxWidth: 880)
 
             HStack(spacing: 10) {
                 TextField(
@@ -1416,7 +1428,7 @@ struct MainStreamWindowView: View {
             .padding(.vertical, 10)
             .background(cardColor, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
             .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Color.white.opacity(0.11), lineWidth: 0.8))
-            .frame(maxWidth: 780)
+            .frame(maxWidth: 880)
         }
         .padding(.horizontal, isPopover ? 14 : 28)
         .padding(.vertical, 10)
@@ -1424,17 +1436,21 @@ struct MainStreamWindowView: View {
     }
 
     private func quickChip(_ text: String) -> some View {
-        Button(text) {
+        Button {
             selectedSegment = .running
             store.sendChat(text)
+        } label: {
+            Text(text)
+                .font(.system(size: 11))
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+                .foregroundStyle(.white.opacity(0.68))
+                .padding(.horizontal, 9)
+                .padding(.vertical, 4)
+                .background(Color.white.opacity(0.05), in: Capsule())
+                .overlay(Capsule().strokeBorder(Color.white.opacity(0.09), lineWidth: 0.6))
         }
         .buttonStyle(.plain)
-        .font(.system(size: 11.5))
-        .foregroundStyle(.white.opacity(0.68))
-        .padding(.horizontal, 10)
-        .padding(.vertical, 4)
-        .background(Color.white.opacity(0.05), in: Capsule())
-        .overlay(Capsule().strokeBorder(Color.white.opacity(0.09), lineWidth: 0.6))
     }
 
     private func submitInput() {

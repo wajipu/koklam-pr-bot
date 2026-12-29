@@ -26,6 +26,6 @@ struct KoKLamPRBotApp: App {
         Window("KoKLam PR Bot", id: "main") {
             MainStreamWindowView(store: store, isPopover: false)
         }
-        .defaultSize(width: 860, height: 680)
+        .defaultSize(width: 940, height: 700)
     }
 }

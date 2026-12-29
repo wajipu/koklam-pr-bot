@@ -37,6 +37,9 @@ type CustomAgentSpec struct {
 
 type Config struct {
 	Repos                []string                   `json:"repos"`
+	WatchOrgs            []string                   `json:"watch_orgs,omitempty"`   // GitHub orgs to auto-discover repos with open PRs (e.g. ["koklam-saas"])
+	IgnoreRepos          []string                   `json:"ignore_repos,omitempty"` // Repos excluded from org auto-discovery (e.g. ["koklam-saas/vben"])
+	SkipBotPRs           *bool                      `json:"skip_bot_prs,omitempty"` // Default true: ignore dependabot / bot-authored PRs
 	LocalRepoMap         map[string]string          `json:"local_repo_map"`
 	AutoReview           *bool                      `json:"auto_review"`
 	CommentTrigger       *bool                      `json:"comment_trigger"`
@@ -184,6 +187,7 @@ type State struct {
 
 type GHCommentAuthor struct {
 	Login string `json:"login"`
+	IsBot bool   `json:"is_bot,omitempty"`
 }
 
 type GHComment struct {
@@ -194,16 +198,17 @@ type GHComment struct {
 }
 
 type GHPR struct {
-	Number      int         `json:"number"`
-	Title       string      `json:"title"`
-	URL         string      `json:"url"`
-	Body        string      `json:"body"`
-	HeadRefName string      `json:"headRefName"`
-	HeadRefOid  string      `json:"headRefOid"`
-	BaseRefName string      `json:"baseRefName"`
-	IsDraft     bool        `json:"isDraft"`
-	UpdatedAt   string      `json:"updatedAt"`
-	Comments    []GHComment `json:"comments"`
+	Number      int             `json:"number"`
+	Title       string          `json:"title"`
+	URL         string          `json:"url"`
+	Body        string          `json:"body"`
+	HeadRefName string          `json:"headRefName"`
+	HeadRefOid  string          `json:"headRefOid"`
+	BaseRefName string          `json:"baseRefName"`
+	IsDraft     bool            `json:"isDraft"`
+	UpdatedAt   string          `json:"updatedAt"`
+	Author      GHCommentAuthor `json:"author"`
+	Comments    []GHComment     `json:"comments"`
 }
 
 // MARK: - API Models (100% compatible with SwiftUI MenuBar app)

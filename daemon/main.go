@@ -635,6 +635,9 @@ func main() {
 			}
 			writeJSON(w, 200, map[string]any{
 				"repos":                 cfg.Repos,
+				"watch_orgs":            cfg.WatchOrgs,
+				"ignore_repos":          cfg.IgnoreRepos,
+				"skip_bot_prs":          boolDefault(cfg.SkipBotPRs, true),
 				"local_repo_map":        cfg.LocalRepoMap,
 				"allowed_commenters":    allow,
 				"auto_review":           boolDefault(cfg.AutoReview, true),
@@ -666,6 +669,9 @@ func main() {
 		case http.MethodPost:
 			var patch struct {
 				Repos               *[]string          `json:"repos"`
+				WatchOrgs           *[]string          `json:"watch_orgs"`
+				IgnoreRepos         *[]string          `json:"ignore_repos"`
+				SkipBotPRs          *bool              `json:"skip_bot_prs"`
 				LocalRepoMap        *map[string]string `json:"local_repo_map"`
 				AllowedCommenters   *[]string          `json:"allowed_commenters"`
 				AutoReview          *bool              `json:"auto_review"`
@@ -698,6 +704,15 @@ func main() {
 			cfg := bot.reloadConfig()
 			if patch.Repos != nil {
 				cfg.Repos = *patch.Repos
+			}
+			if patch.WatchOrgs != nil {
+				cfg.WatchOrgs = *patch.WatchOrgs
+			}
+			if patch.IgnoreRepos != nil {
+				cfg.IgnoreRepos = *patch.IgnoreRepos
+			}
+			if patch.SkipBotPRs != nil {
+				cfg.SkipBotPRs = patch.SkipBotPRs
 			}
 			if patch.LocalRepoMap != nil {
 				cfg.LocalRepoMap = *patch.LocalRepoMap

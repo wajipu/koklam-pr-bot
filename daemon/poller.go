@@ -86,10 +86,122 @@ func (b *Bot) enqueueJob(job reviewJob) bool {
 	return true
 }
 
+type ghSearchPRItem struct {
+	Number     int `json:"number"`
+	IsDraft    bool `json:"isDraft"`
+	Repository struct {
+		NameWithOwner string `json:"nameWithOwner"`
+	} `json:"repository"`
+	Author GHCommentAuthor `json:"author"`
+}
+
+func isBotAuthorLogin(login string, isBot bool) bool {
+	if isBot {
+		return true
+	}
+	l := strings.ToLower(strings.TrimSpace(login))
+	if l == "" {
+		return false
+	}
+	if strings.HasSuffix(l, "[bot]") || strings.HasPrefix(l, "app/") {
+		return true
+	}
+	switch l {
+	case "dependabot", "renovate", "github-actions", "koklam-pr-bot":
+		return true
+	}
+	return false
+}
+
+func isIgnoredRepo(repo string, ignoreList []string) bool {
+	full := strings.ToLower(strings.TrimSpace(repo))
+	short := strings.ToLower(shortRepoName(repo))
+	for _, ig := range ignoreList {
+		cand := strings.ToLower(strings.TrimSpace(ig))
+		if cand == "" {
+			continue
+		}
+		if cand == full || cand == short {
+			return true
+		}
+	}
+	return false
+}
+
+func mergeDiscoveredOrgRepos(baseRepos, ignoreRepos []string, searchItems []ghSearchPRItem, skipBotPRs bool) ([]string, int) {
+	seen := make(map[string]bool, len(baseRepos)+len(searchItems))
+	result := make([]string, 0, len(baseRepos)+len(searchItems))
+	for _, r := range baseRepos {
+		r = strings.TrimSpace(r)
+		if r == "" {
+			continue
+		}
+		key := strings.ToLower(r)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		result = append(result, r)
+	}
+	extra := 0
+	for _, item := range searchItems {
+		if skipBotPRs && isBotAuthorLogin(item.Author.Login, item.Author.IsBot) {
+			continue
+		}
+		repo := strings.TrimSpace(item.Repository.NameWithOwner)
+		if repo == "" || isIgnoredRepo(repo, ignoreRepos) {
+			continue
+		}
+		key := strings.ToLower(repo)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		result = append(result, repo)
+		extra++
+	}
+	return result, extra
+}
+
+func (b *Bot) discoverWatchedRepos(cfg Config, gh string) ([]string, int, bool) {
+	skipBotPRs := boolDefault(cfg.SkipBotPRs, true)
+	if len(cfg.WatchOrgs) == 0 {
+		repos, extra := mergeDiscoveredOrgRepos(cfg.Repos, cfg.IgnoreRepos, nil, skipBotPRs)
+		return repos, extra, true
+	}
+	var allItems []ghSearchPRItem
+	orgOK := true
+	for _, org := range cfg.WatchOrgs {
+		org = strings.TrimSpace(org)
+		if org == "" {
+			continue
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+		out, errOut, err := runCmd(ctx, "", "", gh, "search", "prs",
+			"--owner", org, "--state", "open", "--limit", "60",
+			"--json", "repository,author,number,isDraft")
+		cancel()
+		if err != nil {
+			orgOK = false
+			b.log(fmt.Sprintf("⚠️ 组织 %s 自动发现 Open PR 失败（本轮仅扫描已配置仓库）: %s", org, truncate(strings.TrimSpace(errOut), 140)))
+			continue
+		}
+		var items []ghSearchPRItem
+		if err := json.Unmarshal([]byte(out), &items); err != nil {
+			orgOK = false
+			b.log(fmt.Sprintf("⚠️ 解析组织 %s Open PR 列表失败: %v", org, err))
+			continue
+		}
+		allItems = append(allItems, items...)
+	}
+	repos, extra := mergeDiscoveredOrgRepos(cfg.Repos, cfg.IgnoreRepos, allItems, skipBotPRs)
+	return repos, extra, orgOK
+}
+
 func (b *Bot) scanOnce() int {
 	cfg := b.reloadConfig()
-	if len(cfg.Repos) == 0 {
-		b.log("未配置监听仓库，请编辑 " + b.configPath)
+	if len(cfg.Repos) == 0 && len(cfg.WatchOrgs) == 0 {
+		b.log("未配置监听仓库或组织，请编辑 " + b.configPath)
 		return 0
 	}
 	gh := findBin(cfg.GhBin, "gh", []string{"/opt/homebrew/bin/gh", "/usr/local/bin/gh"})
@@ -98,16 +210,26 @@ func (b *Bot) scanOnce() int {
 	b.scanning = true
 	b.mu.Unlock()
 
-	b.log(fmt.Sprintf("开始扫描 %d 个仓库的 Open PR...", len(cfg.Repos)))
+	reposToScan, extraOrgRepos, orgDiscoverOK := b.discoverWatchedRepos(cfg, gh)
+	if extraOrgRepos > 0 {
+		b.log(fmt.Sprintf("开始扫描 %d 个仓库的 Open PR（含组织自动发现 %d 个）...", len(reposToScan), extraOrgRepos))
+	} else {
+		b.log(fmt.Sprintf("开始扫描 %d 个仓库的 Open PR...", len(reposToScan)))
+	}
 	foundPRs := make([]OpenPR, 0, 16)
-	scannedOKRepos := make(map[string]bool, len(cfg.Repos))
+	scannedOKRepos := make(map[string]bool, len(reposToScan))
+	inScanSet := make(map[string]bool, len(reposToScan))
+	for _, r := range reposToScan {
+		inScanSet[strings.ToLower(r)] = true
+	}
+	skipBotPRs := boolDefault(cfg.SkipBotPRs, true)
 	added := 0
 
-	for _, repo := range cfg.Repos {
+	for _, repo := range reposToScan {
 		ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 		stdout, stderr, err := runCmd(ctx, "", "", gh, "pr", "list",
 			"--repo", repo, "--state", "open", "--limit", "20",
-			"--json", "number,title,url,body,headRefName,headRefOid,baseRefName,isDraft,comments,updatedAt")
+			"--json", "number,title,url,body,headRefName,headRefOid,baseRefName,isDraft,author,comments,updatedAt")
 		cancel()
 		if err != nil {
 			b.log(fmt.Sprintf("扫描 %s 失败: %s", repo, truncate(strings.TrimSpace(stderr), 140)))
@@ -121,6 +243,9 @@ func (b *Bot) scanOnce() int {
 		scannedOKRepos[strings.ToLower(repo)] = true
 
 		for _, pr := range prs {
+			if skipBotPRs && isBotAuthorLogin(pr.Author.Login, pr.Author.IsBot) {
+				continue
+			}
 			skip := false
 			for _, pfx := range cfg.IgnoreBranchPrefixes {
 				if pfx != "" && strings.HasPrefix(pr.HeadRefName, pfx) {
@@ -364,10 +489,18 @@ func (b *Bot) scanOnce() int {
 	for _, p := range foundPRs {
 		openSet[fmt.Sprintf("%s#%d", p.Repo, p.Number)] = true
 	}
+	repoScanReliable := func(repo string) bool {
+		key := strings.ToLower(repo)
+		if inScanSet[key] {
+			return scannedOKRepos[key]
+		}
+		// Repo was not in this round's scan set: reliable ONLY if org discovery succeeded (meaning 0 open PRs now)
+		return len(cfg.WatchOrgs) > 0 && orgDiscoverOK
+	}
 	b.mu.Lock()
 	// Keep previously cached openPRs for any repo whose scan failed due to transient network error
 	for _, prev := range b.openPRs {
-		if !scannedOKRepos[strings.ToLower(prev.Repo)] {
+		if !repoScanReliable(prev.Repo) {
 			foundPRs = append(foundPRs, prev)
 			openSet[fmt.Sprintf("%s#%d", prev.Repo, prev.Number)] = true
 		}
@@ -375,12 +508,12 @@ func (b *Bot) scanOnce() int {
 	b.openPRs = foundPRs
 	b.lastScanAt = &nowStr
 	b.scanning = false
-	if len(b.state.PendingDecisions) > 0 && len(cfg.Repos) > 0 {
+	if len(b.state.PendingDecisions) > 0 && (len(cfg.Repos) > 0 || len(cfg.WatchOrgs) > 0) {
 		kept := b.state.PendingDecisions[:0]
 		pruned := 0
 		for _, d := range b.state.PendingDecisions {
 			// NEVER prune pending decisions for a repo that failed to scan this round
-			if !scannedOKRepos[strings.ToLower(d.Repo)] || openSet[fmt.Sprintf("%s#%d", d.Repo, d.Number)] {
+			if !repoScanReliable(d.Repo) || openSet[fmt.Sprintf("%s#%d", d.Repo, d.Number)] {
 				kept = append(kept, d)
 			} else {
 				pruned++

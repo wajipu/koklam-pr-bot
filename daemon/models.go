@@ -35,6 +35,13 @@ type CustomAgentSpec struct {
 	Fresh  []string `json:"fresh"`
 }
 
+type RepoBetaHookConfig struct {
+	Branch          string `json:"branch,omitempty"`           // default "develop"
+	Script          string `json:"script"`                     // e.g. ~/.koklam-pr-bot/scripts/deploy-miniapps-beta.sh
+	DebounceMinutes *int   `json:"debounce_minutes,omitempty"` // nil -> cfg.BetaDebounceMinutes (default 5); 0 -> immediate
+	Enabled         *bool  `json:"enabled,omitempty"`          // default true
+}
+
 type Config struct {
 	Repos                []string                   `json:"repos"`
 	WatchOrgs            []string                   `json:"watch_orgs,omitempty"`   // GitHub orgs to auto-discover repos with open PRs (e.g. ["koklam-saas"])
@@ -71,10 +78,13 @@ type Config struct {
 	PiBin                string                     `json:"pi_bin"`
 	OpencodeBin          string                     `json:"opencode_bin"`
 	CustomAgents         map[string]CustomAgentSpec `json:"custom_agents"`
-	BetaDeployMode       string                     `json:"beta_deploy_mode"`      // local_script | codeup | disabled
-	BetaDeployScript     string                     `json:"beta_deploy_script"`    // e.g. ~/.koklam-pr-bot/scripts/deploy-koklam-beta.sh
-	BetaDebounceMinutes  *int                       `json:"beta_debounce_minutes"` // default 5
-	DBMigrationMode      string                     `json:"db_migration_mode"`     // auto_tiered | manual_approve | disabled
+	BetaDeployMode       string                        `json:"beta_deploy_mode"`             // local_script | codeup | disabled
+	BetaDeployScript     string                        `json:"beta_deploy_script"`           // e.g. ~/.koklam-pr-bot/scripts/deploy-koklam-beta.sh
+	BetaDebounceMinutes  *int                          `json:"beta_debounce_minutes"`        // default 5
+	ReleaseDeployHost    string                        `json:"release_deploy_host,omitempty"`   // default koklam_release
+	ReleaseDeployScript  string                        `json:"release_deploy_script,omitempty"` // default ~/.koklam-pr-bot/scripts/deploy-koklam-release.sh
+	RepoBetaHooks        map[string]RepoBetaHookConfig `json:"repo_beta_hooks,omitempty"`    // per-repo post-merge Beta deploy hooks
+	DBMigrationMode      string                        `json:"db_migration_mode"`       // auto_tiered | manual_approve | disabled
 	DBMigrationScript    string                     `json:"db_migration_script"`   // e.g. ~/.koklam-pr-bot/scripts/run-beta-migration.sh
 	Servers              []ServerTargetConfig       `json:"servers,omitempty"`     // configurable multi-server health targets
 }
@@ -178,9 +188,10 @@ type State struct {
 	DailyUsage        map[string]TokenUsage     `json:"daily_usage"`
 	PendingDecisions  []DecisionItem            `json:"pending_decisions"`
 	ResolvedDecisions []ResolvedDecision        `json:"resolved_decisions"`
-	ChatMessages        []ChatMessage             `json:"chat_messages"`
-	TimelineEvents      []TimelineEvent           `json:"timeline_events"`
-	PendingBetaDeployAt string                    `json:"pending_beta_deploy_at,omitempty"`
+	ChatMessages         []ChatMessage     `json:"chat_messages"`
+	TimelineEvents       []TimelineEvent   `json:"timeline_events"`
+	PendingBetaDeployAt  string            `json:"pending_beta_deploy_at,omitempty"`
+	PendingRepoBetaHooks map[string]string `json:"pending_repo_beta_hooks,omitempty"`
 }
 
 // MARK: - GitHub PR JSON
@@ -363,8 +374,14 @@ type Bot struct {
 	depStateCache      map[string]prStateCacheEntry
 	depResumeTried     map[string]bool
 	codeupSyncTimer    *time.Timer
-	codeupSyncAt     time.Time
-	betaHealth       *BetaHealthSnapshot
+	codeupSyncAt       time.Time
+	repoHookTimers     map[string]*time.Timer
+	repoHookGen        map[string]uint64
+	repoHookAt         map[string]time.Time
+	repoHookMu         map[string]*sync.Mutex
+	repoHookRunner     func(cfg Config, repo string, hook RepoBetaHookConfig) (bool, string)
+	repoHookDelayUnit  time.Duration // optional test override; 0 defaults to time.Minute
+	betaHealth         *BetaHealthSnapshot
 	serversHealth    []ServerHealthSnapshot
 	lastAutoMergeTry map[string]string
 
@@ -404,6 +421,10 @@ func newBot() *Bot {
 		migrationApprovals: make(map[string]bool),
 		depStateCache:      make(map[string]prStateCacheEntry),
 		depResumeTried:     make(map[string]bool),
+		repoHookTimers:     make(map[string]*time.Timer),
+		repoHookGen:        make(map[string]uint64),
+		repoHookAt:         make(map[string]time.Time),
+		repoHookMu:         make(map[string]*sync.Mutex),
 		nextScanTime:       time.Now().Add(3 * time.Second),
 		wakeScan:           make(chan struct{}, 1),
 		wakeServerProbe:    make(chan struct{}, 1),
@@ -502,11 +523,12 @@ func (b *Bot) reloadConfig() Config {
 
 func (b *Bot) loadState() {
 	b.state = State{
-		SeenAuto:        make(map[string]string),
-		SeenCmd:         make(map[string]string),
-		FixRounds:       make(map[string]int),
-		SessionBindings: make(map[string]SessionBinding),
-		DailyUsage:      make(map[string]TokenUsage),
+		SeenAuto:             make(map[string]string),
+		SeenCmd:              make(map[string]string),
+		FixRounds:            make(map[string]int),
+		SessionBindings:      make(map[string]SessionBinding),
+		DailyUsage:           make(map[string]TokenUsage),
+		PendingRepoBetaHooks: make(map[string]string),
 	}
 	if raw, err := os.ReadFile(b.statePath); err == nil {
 		_ = json.Unmarshal(raw, &b.state)
@@ -524,6 +546,9 @@ func (b *Bot) loadState() {
 		}
 		if b.state.DailyUsage == nil {
 			b.state.DailyUsage = make(map[string]TokenUsage)
+		}
+		if b.state.PendingRepoBetaHooks == nil {
+			b.state.PendingRepoBetaHooks = make(map[string]string)
 		}
 	}
 }

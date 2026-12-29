@@ -312,6 +312,39 @@ final class BotStore: ObservableObject {
         }
     }
 
+    func fetchReleasePreview() async -> ReleasePreview? {
+        guard let url = URL(string: "http://127.0.0.1:18787/api/release/preview") else { return nil }
+        do {
+            var req = URLRequest(url: url)
+            req.timeoutInterval = 35
+            let (data, _) = try await localSession.data(for: req)
+            return try JSONDecoder().decode(ReleasePreview.self, from: data)
+        } catch {
+            return nil
+        }
+    }
+
+    func deployRelease(expectedSHA: String, services: [String], backupDB: Bool) {
+        Task {
+            let ok = await post(path: "api/release/deploy", body: [
+                "confirm": true,
+                "expected_sha": expectedSHA,
+                "services": services,
+                "backup_db": backupDB,
+            ])
+            showToast(ok ? "🚀 已启动生产发布，请在「进行中」查看实时进度" : "启动生产发布失败，请检查日志")
+            refreshNow()
+        }
+    }
+
+    func rollbackRelease(image: String) {
+        Task {
+            let ok = await post(path: "api/release/rollback", body: ["image": image])
+            showToast(ok ? "⏪ 已触发生产回滚并等待健康检查..." : "触发生产回滚失败")
+            refreshNow()
+        }
+    }
+
     func refreshServersHealthNow() async -> [ServerHealthSnapshot] {
         guard let url = URL(string: "http://127.0.0.1:18787/api/servers-health") else { return serversHealth }
         do {

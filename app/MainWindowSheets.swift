@@ -268,6 +268,15 @@ extension MainStreamWindowView {
                 Label("服务器状态巡检", systemImage: "server.rack")
                     .font(.system(size: 14, weight: .bold))
                 Spacer()
+                if activeSrv?.id == "release" {
+                    Button("🚀 发布生产") {
+                        showBetaHealthSheet = false
+                        showReleaseDeploySheet = true
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.orange)
+                    .controlSize(.small)
+                }
                 Button("管理服务器") {
                     showBetaHealthSheet = false
                     showSettings = true
@@ -376,15 +385,20 @@ extension MainStreamWindowView {
 
                         // Rollback section (only when allow_rollback is enabled on this server)
                         if srv.allow_rollback == true {
+                            let isReleaseSrv = srv.id == "release"
                             VStack(alignment: .leading, spacing: 8) {
                                 HStack {
-                                    Text("一键回滚历史版本（约 10 秒）")
+                                    Text(isReleaseSrv ? "生产一键回滚历史镜像（含健康检查）" : "一键回滚历史版本（约 10 秒）")
                                         .font(.system(size: 12, weight: .semibold))
                                         .foregroundStyle(.secondary)
                                     Spacer()
                                     if let firstPrev = rollbackList.first {
                                         Button("回滚上一版") {
-                                            store.rollbackBeta(image: firstPrev)
+                                            if isReleaseSrv {
+                                                store.rollbackRelease(image: firstPrev)
+                                            } else {
+                                                store.rollbackBeta(image: firstPrev)
+                                            }
                                             showBetaHealthSheet = false
                                         }
                                         .buttonStyle(.borderedProminent)
@@ -404,7 +418,11 @@ extension MainStreamWindowView {
                                                 .foregroundStyle(.white.opacity(0.85))
                                             Spacer()
                                             Button("切回此版") {
-                                                store.rollbackBeta(image: img)
+                                                if isReleaseSrv {
+                                                    store.rollbackRelease(image: img)
+                                                } else {
+                                                    store.rollbackBeta(image: img)
+                                                }
                                                 showBetaHealthSheet = false
                                             }
                                             .buttonStyle(.bordered)
@@ -480,5 +498,240 @@ extension MainStreamWindowView {
         if n >= 1_000_000 { return String(format: "%.1fM", Double(n) / 1_000_000) }
         if n >= 1_000 { return String(format: "%.1fK", Double(n) / 1_000) }
         return "\(n)"
+    }
+}
+
+struct ReleaseDeploySheetView: View {
+    @ObservedObject var store: BotStore
+    var onDeployStarted: () -> Void
+    var onClose: () -> Void
+
+    @State private var preview: ReleasePreview?
+    @State private var loading = true
+    @State private var deployAPI = true
+    @State private var deployRealtime = false
+    @State private var deployEdge = false
+    @State private var backupDB = true
+    @State private var sqlAcked = false
+    @State private var prodAcked = false
+
+    private var selectedServices: [String] {
+        var list: [String] = []
+        if deployAPI { list.append("api") }
+        if deployRealtime { list.append("realtime") }
+        if deployEdge { list.append("edge-rpc") }
+        return list
+    }
+
+    private var canDeploy: Bool {
+        guard let p = preview, p.ok, p.deploy_script_exists, !p.deploy_running else { return false }
+        if selectedServices.isEmpty { return false }
+        if !p.sql_files.isEmpty && !sqlAcked { return false }
+        return prodAcked
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                Label("生产环境发布确认（Release）", systemImage: "flame.fill")
+                    .font(.system(size: 14, weight: .bold))
+                    .foregroundStyle(.orange)
+                Spacer()
+                Button("刷新预检") {
+                    Task { await loadPreview() }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(loading)
+                Button("取消") { onClose() }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+            }
+            .padding(14)
+
+            Divider().opacity(0.2)
+
+            if loading {
+                VStack(spacing: 10) {
+                    ProgressView()
+                    Text("正在拉取 origin/release 并比对生产主机当前版本...")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if let p = preview {
+                if !p.ok {
+                    VStack(spacing: 10) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.system(size: 26))
+                            .foregroundStyle(.red)
+                        Text(p.error ?? "预检失败")
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(.red.opacity(0.9))
+                            .multilineTextAlignment(.center)
+                    }
+                    .padding(24)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 14) {
+                            // Version summary card
+                            VStack(alignment: .leading, spacing: 6) {
+                                HStack {
+                                    Text("目标主机：\(p.host) · 分支：origin/\(p.branch)")
+                                        .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                                        .foregroundStyle(.orange)
+                                    Spacer()
+                                    if p.already_up_to_date {
+                                        Text("线上已是最新提交")
+                                            .font(.system(size: 10.5, weight: .semibold))
+                                            .foregroundStyle(.green)
+                                            .padding(.horizontal, 7)
+                                            .padding(.vertical, 2)
+                                            .background(Color.green.opacity(0.16), in: Capsule())
+                                    }
+                                }
+                                Text("当前线上 API：\(p.current_api_image.isEmpty ? "未知" : p.current_api_image)")
+                                    .font(.system(size: 11, design: .monospaced))
+                                    .foregroundStyle(.secondary)
+                                Text("即将发布版本：\(p.target_summary)")
+                                    .font(.system(size: 12, weight: .medium))
+                                    .foregroundStyle(.white.opacity(0.92))
+                            }
+                            .padding(11)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 9))
+
+                            // SQL warning banner
+                            if !p.sql_files.isEmpty {
+                                VStack(alignment: .leading, spacing: 6) {
+                                    Label("检测到 \(p.sql_files.count) 个 SQL 文件变更（脚本不会自动执行生产 DDL）", systemImage: "exclamationmark.triangle.fill")
+                                        .font(.system(size: 12, weight: .semibold))
+                                        .foregroundStyle(.red)
+                                    ForEach(p.sql_files, id: \.self) { f in
+                                        Text("• \(f)")
+                                            .font(.system(size: 11, design: .monospaced))
+                                            .foregroundStyle(.white.opacity(0.85))
+                                    }
+                                    Toggle("我已确认生产数据库 SQL 迁移已人工执行完毕或无需执行", isOn: $sqlAcked)
+                                        .font(.system(size: 11.5, weight: .medium))
+                                        .padding(.top, 2)
+                                }
+                                .padding(11)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(Color.red.opacity(0.12), in: RoundedRectangle(cornerRadius: 9))
+                                .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(Color.red.opacity(0.45), lineWidth: 0.9))
+                            }
+
+                            // Service selection
+                            VStack(alignment: .leading, spacing: 8) {
+                                Text("选择本次要构建并切换的生产服务（仅重启所选容器，不动数据库/Redis/MQTT）")
+                                    .font(.system(size: 11.5, weight: .semibold))
+                                    .foregroundStyle(.secondary)
+                                Toggle("Java 云端主服务 (api · koklam-production-api-1)" + (p.has_java_changes ? "  [有变更]" : ""), isOn: $deployAPI)
+                                    .font(.system(size: 12))
+                                Toggle("Go 实时网关 (realtime · koklam-production-realtime-1)" + (p.has_realtime_changes ? "  [有变更]" : ""), isOn: $deployRealtime)
+                                    .font(.system(size: 12))
+                                Toggle("Go 收银网关 (edge-rpc · koklam-production-edge-rpc-1)" + (p.has_edge_changes ? "  [有变更]" : ""), isOn: $deployEdge)
+                                    .font(.system(size: 12))
+                                Divider().opacity(0.2)
+                                Toggle("发布前自动执行生产 PostgreSQL 备份（backup-postgres.sh）", isOn: $backupDB)
+                                    .font(.system(size: 12))
+                            }
+                            .padding(11)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 9))
+
+                            // Commits list
+                            if !p.commits.isEmpty {
+                                VStack(alignment: .leading, spacing: 6) {
+                                    Text("包含提交（\(p.commits.count)）")
+                                        .font(.system(size: 11.5, weight: .semibold))
+                                        .foregroundStyle(.secondary)
+                                    ForEach(p.commits) { c in
+                                        HStack(alignment: .top, spacing: 8) {
+                                            Text(c.sha)
+                                                .font(.system(size: 11, design: .monospaced))
+                                                .foregroundStyle(.cyan)
+                                            Text(c.subject)
+                                                .font(.system(size: 11.5))
+                                                .foregroundStyle(.white.opacity(0.88))
+                                                .lineLimit(2)
+                                            Spacer()
+                                            Text(c.date)
+                                                .font(.system(size: 10.5, design: .monospaced))
+                                                .foregroundStyle(.secondary)
+                                        }
+                                    }
+                                }
+                                .padding(11)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(Color.white.opacity(0.04), in: RoundedRectangle(cornerRadius: 9))
+                            }
+
+                            // Final explicit production acknowledgement
+                            Toggle("我确认将 origin/release (\(p.target_sha9)) 发布到生产服务器 \(p.host)（健康检查异常时将自动回滚）", isOn: $prodAcked)
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(.orange)
+                                .padding(10)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 9))
+                                .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(Color.orange.opacity(0.4), lineWidth: 0.9))
+                        }
+                        .padding(14)
+                    }
+
+                    Divider().opacity(0.2)
+
+                    HStack {
+                        if p.deploy_running {
+                            Text("⚠️ 已有生产发布正在运行，请先等待完成")
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(.orange)
+                        } else if !p.deploy_script_exists {
+                            Text("⚠️ 缺少 ~/.koklam-pr-bot/scripts/deploy-koklam-release.sh")
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(.red)
+                        } else {
+                            Text("将发布：\(selectedServices.isEmpty ? "未选择" : selectedServices.joined(separator: ", "))")
+                                .font(.system(size: 11.5, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Button("🚀 确认发布生产") {
+                            store.deployRelease(
+                                expectedSHA: p.target_sha,
+                                services: selectedServices,
+                                backupDB: backupDB
+                            )
+                            onDeployStarted()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(.orange)
+                        .controlSize(.regular)
+                        .disabled(!canDeploy)
+                    }
+                    .padding(14)
+                }
+            }
+        }
+        .frame(width: 620, height: 560)
+        .task {
+            await loadPreview()
+        }
+    }
+
+    private func loadPreview() async {
+        loading = true
+        sqlAcked = false
+        prodAcked = false
+        let res = await store.fetchReleasePreview()
+        preview = res
+        if let p = res, p.ok {
+            deployAPI = p.has_java_changes || (!p.has_realtime_changes && !p.has_edge_changes)
+            deployRealtime = p.has_realtime_changes
+            deployEdge = p.has_edge_changes
+        }
+        loading = false
     }
 }

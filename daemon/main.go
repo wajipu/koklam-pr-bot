@@ -398,6 +398,55 @@ func main() {
 		snaps := bot.checkAllServersHealthOnce(cfg)
 		writeJSON(w, 200, map[string]any{"ok": true, "servers": snaps})
 	})
+	mux.HandleFunc("/api/release/preview", func(w http.ResponseWriter, r *http.Request) {
+		cfg := bot.reloadConfig()
+		prev := bot.previewReleaseDeploy(cfg)
+		code := 200
+		if !prev.OK {
+			code = 500
+		}
+		writeJSON(w, code, prev)
+	})
+	mux.HandleFunc("/api/release/deploy", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeJSON(w, 405, map[string]any{"ok": false})
+			return
+		}
+		var req struct {
+			Confirm     bool     `json:"confirm"`
+			ExpectedSHA string   `json:"expected_sha"`
+			Services    []string `json:"services"`
+			BackupDB    *bool    `json:"backup_db"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSON(w, 400, map[string]any{"ok": false, "message": "JSON 解析失败"})
+			return
+		}
+		if !req.Confirm {
+			writeJSON(w, 400, map[string]any{"ok": false, "message": "生产发布需要显式 confirm=true 二次确认"})
+			return
+		}
+		backupDB := true
+		if req.BackupDB != nil {
+			backupDB = *req.BackupDB
+		}
+		cfg := bot.reloadConfig()
+		go bot.deployReleaseNow(cfg, req.ExpectedSHA, req.Services, backupDB)
+		writeJSON(w, 200, map[string]any{"ok": true, "message": "已启动生产发布，请在「进行中」查看实时进度"})
+	})
+	mux.HandleFunc("/api/release/rollback", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeJSON(w, 405, map[string]any{"ok": false})
+			return
+		}
+		var req struct {
+			Image string `json:"image"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		cfg := bot.reloadConfig()
+		go bot.rollbackReleaseTo(cfg, req.Image)
+		writeJSON(w, 200, map[string]any{"ok": true, "message": "已触发生产环境回滚，正在恢复容器并验收健康状态..."})
+	})
 	mux.HandleFunc("/api/server-logs", func(w http.ResponseWriter, r *http.Request) {
 		cfg := bot.reloadConfig()
 		id := strings.TrimSpace(r.URL.Query().Get("id"))
@@ -660,6 +709,7 @@ func main() {
 				"beta_deploy_mode":      bot.effectiveBetaMode(cfg),
 				"beta_deploy_script":    bot.effectiveBetaScript(cfg),
 				"beta_debounce_minutes": bot.effectiveBetaDebounceMin(cfg),
+				"repo_beta_hooks":       nonNilRepoBetaHooks(cfg.RepoBetaHooks),
 				"db_migration_mode":     bot.effectiveDBMigrationMode(cfg),
 				"db_migration_script":   bot.effectiveDBMigrationScript(cfg),
 				"servers":               bot.effectiveServers(cfg),
@@ -690,10 +740,11 @@ func main() {
 				ReasoningEffort     *string            `json:"reasoning_effort"`
 				PollIntervalSeconds *int               `json:"poll_interval_seconds"`
 				Concurrency         *int               `json:"concurrency"`
-				BetaDeployMode      *string            `json:"beta_deploy_mode"`
-				BetaDeployScript    *string            `json:"beta_deploy_script"`
-				BetaDebounceMinutes *int               `json:"beta_debounce_minutes"`
-				DBMigrationMode     *string               `json:"db_migration_mode"`
+				BetaDeployMode      *string                        `json:"beta_deploy_mode"`
+				BetaDeployScript    *string                        `json:"beta_deploy_script"`
+				BetaDebounceMinutes *int                           `json:"beta_debounce_minutes"`
+				RepoBetaHooks       *map[string]RepoBetaHookConfig `json:"repo_beta_hooks"`
+				DBMigrationMode     *string                        `json:"db_migration_mode"`
 				DBMigrationScript   *string               `json:"db_migration_script"`
 				Servers             *[]ServerTargetConfig `json:"servers"`
 			}
@@ -796,6 +847,9 @@ func main() {
 			if patch.BetaDebounceMinutes != nil && *patch.BetaDebounceMinutes >= 0 && *patch.BetaDebounceMinutes <= 60 {
 				v := *patch.BetaDebounceMinutes
 				cfg.BetaDebounceMinutes = &v
+			}
+			if patch.RepoBetaHooks != nil {
+				cfg.RepoBetaHooks = sanitizeRepoBetaHooks(*patch.RepoBetaHooks)
 			}
 			if patch.DBMigrationMode != nil {
 				m := strings.ToLower(strings.TrimSpace(*patch.DBMigrationMode))

@@ -283,6 +283,35 @@ struct GitHubRelease: Codable, Sendable {
     let html_url: String
 }
 
+struct ReleaseCommitItem: Codable, Identifiable, Equatable, Sendable {
+    let sha: String
+    let subject: String
+    let date: String
+    var id: String { sha + subject }
+}
+
+struct ReleasePreview: Codable, Equatable, Sendable {
+    let ok: Bool
+    let error: String?
+    let host: String
+    let branch: String
+    let target_sha: String
+    let target_sha9: String
+    let target_summary: String
+    let current_api_image: String
+    let current_realtime_image: String
+    let current_edge_image: String
+    let current_sha: String
+    let already_up_to_date: Bool
+    let commits: [ReleaseCommitItem]
+    let sql_files: [String]
+    let has_java_changes: Bool
+    let has_realtime_changes: Bool
+    let has_edge_changes: Bool
+    let deploy_script_exists: Bool
+    let deploy_running: Bool
+}
+
 struct BotConfigPayload: Codable, Equatable, Sendable {
     var repos: [String]
     var local_repo_map: [String: String]?

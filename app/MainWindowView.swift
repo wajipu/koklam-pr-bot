@@ -33,6 +33,7 @@ struct MainStreamWindowView: View {
     @State var showSettings = false
     @State var showDigestSheet = false
     @State var showBetaHealthSheet = false
+    @State var showReleaseDeploySheet = false
     @State var selectedServerID: String = ""
     @State var selectedLogContainer: String = ""
     @State var digestMarkdown = ""
@@ -104,6 +105,14 @@ struct MainStreamWindowView: View {
         }
         .sheet(isPresented: $showBetaHealthSheet) {
             betaHealthSheetView
+        }
+        .sheet(isPresented: $showReleaseDeploySheet) {
+            ReleaseDeploySheetView(store: store) {
+                showReleaseDeploySheet = false
+                selectedSegment = .running
+            } onClose: {
+                showReleaseDeploySheet = false
+            }
         }
     }
 
@@ -1062,6 +1071,9 @@ struct MainStreamWindowView: View {
             if ev.actor == "Beta 部署" {
                 return store.activeTasks.contains { $0.id.hasPrefix("beta-deploy|") }
             }
+            if ev.actor == "生产发布" {
+                return store.activeTasks.contains { $0.id.hasPrefix("release-deploy|") }
+            }
             if let r = ev.repo, let n = ev.number, n > 0 {
                 return store.activeTasks.contains { $0.repo == r && $0.number == n }
             }
@@ -1286,11 +1298,16 @@ struct MainStreamWindowView: View {
         VStack(spacing: 8) {
             // Orca-style live floating status pill when any Review / Fix / Deploy task is running
             if let active = store.activeTasks.first {
-                let isDeploy = active.id.hasPrefix("beta-deploy|")
+                let isReleaseDeploy = active.id.hasPrefix("release-deploy|")
+                let isBetaDeploy = active.id.hasPrefix("beta-deploy|")
+                let isDeploy = isBetaDeploy || isReleaseDeploy
                 let isFix = !isDeploy && (active.id.hasPrefix("fix|") || active.stage.contains("修复"))
-                let pillText = isDeploy
-                    ? "正在部署 Beta · \(active.title) · \(active.stage)"
-                    : "\(isFix ? "续接 Agent 修复" : "正在评审") \(active.displayRepo)#\(active.number) · \(active.stage)"
+                let pillText = isReleaseDeploy
+                    ? "正在发布生产 · \(active.title) · \(active.stage)"
+                    : (isBetaDeploy
+                        ? "正在部署 Beta · \(active.title) · \(active.stage)"
+                        : "\(isFix ? "续接 Agent 修复" : "正在评审") \(active.displayRepo)#\(active.number) · \(active.stage)")
+                let pillAccent: Color = isReleaseDeploy ? .orange : (isBetaDeploy ? .cyan : .white)
                 HStack(spacing: 6) {
                     ProgressView()
                         .controlSize(.mini)
@@ -1302,7 +1319,7 @@ struct MainStreamWindowView: View {
                         .lineLimit(1)
                     Text(formatDuration(active.elapsed_sec))
                         .font(.system(size: 10.5, design: .monospaced))
-                        .foregroundStyle(isDeploy ? Color.cyan : .white.opacity(0.55))
+                        .foregroundStyle(isDeploy ? pillAccent : .white.opacity(0.55))
                     if store.activeTasks.count > 1 {
                         Text("+\(store.activeTasks.count - 1)")
                             .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
@@ -1311,14 +1328,26 @@ struct MainStreamWindowView: View {
                 }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 5)
-                .background((isDeploy ? Color.cyan.opacity(0.12) : Color.white.opacity(0.07)), in: Capsule())
-                .overlay(Capsule().strokeBorder(isDeploy ? Color.cyan.opacity(0.35) : Color.white.opacity(0.11), lineWidth: 0.7))
+                .background((isDeploy ? pillAccent.opacity(0.14) : Color.white.opacity(0.07)), in: Capsule())
+                .overlay(Capsule().strokeBorder(isDeploy ? pillAccent.opacity(0.42) : Color.white.opacity(0.11), lineWidth: 0.7))
             }
 
             // Quick prompt chips + Beta sync countdown + today token usage
             HStack(spacing: 8) {
                 quickChip("open 都看下吧")
                 quickChip("🚀 部署 Beta")
+                Button {
+                    showReleaseDeploySheet = true
+                } label: {
+                    Text("🚀 发布生产")
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(.orange.opacity(0.92))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3.5)
+                        .background(Color.orange.opacity(0.12), in: Capsule())
+                        .overlay(Capsule().strokeBorder(Color.orange.opacity(0.35), lineWidth: 0.7))
+                }
+                .buttonStyle(.plain)
                 quickChip("📦 打包收银机")
                 if store.codeupSyncPendingSec > 0 {
                     Button {

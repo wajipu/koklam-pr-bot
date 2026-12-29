@@ -592,11 +592,11 @@ struct PopoverView: View {
                             .font(.system(size: 11.5))
 
                         HStack(spacing: 6) {
-                            Button("授权并续接修复") {
+                            Button("复制修复指令") {
                                 let txt = decisionReplies[dec.id] ?? ""
-                                store.replyDecision(id: dec.id, action: "authorize_fix", replyText: txt)
-                                decisionReplies.removeValue(forKey: dec.id)
-                                tab = .running
+                                NSPasteboard.general.clearContents()
+                                NSPasteboard.general.setString(dec.fixPrompt(note: txt), forType: .string)
+                                store.showToast("📋 已复制修复指令，可直接粘贴给原会话")
                             }
                             .buttonStyle(.borderedProminent)
                             .controlSize(.mini)

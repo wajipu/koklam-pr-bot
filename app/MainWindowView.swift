@@ -1016,8 +1016,10 @@ struct MainStreamWindowView: View {
                     .tint(.green)
                     .controlSize(.small)
                 } else {
-                    Button("授权新开会话修复") {
-                        store.replyDecision(id: dec.id, action: "authorize_fix", replyText: "授权新开会话修复")
+                    Button("复制修复指令") {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(dec.fixPrompt(), forType: .string)
+                        store.showToast("📋 已复制修复指令，可直接粘贴给原会话")
                     }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
@@ -1335,8 +1337,20 @@ struct MainStreamWindowView: View {
                         .overlay(Capsule().strokeBorder(Color.cyan.opacity(0.35), lineWidth: 0.7))
                     }
                     .buttonStyle(.plain)
-                } else if let firstDec = store.pendingDecisions.first {
-                    quickChip("授权新开会话修复 #\(firstDec.number)")
+                } else if let firstDec = store.pendingDecisions.first, firstDec.reason != "db_migration" {
+                    Button {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(firstDec.fixPrompt(), forType: .string)
+                        store.showToast("📋 已复制 #\(firstDec.number) 修复指令，可直接粘贴给原会话")
+                    } label: {
+                        Text("📋 复制 #\(firstDec.number) 修复指令")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(.white.opacity(0.65))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3.5)
+                            .background(Color.white.opacity(0.06), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
                 }
                 Spacer()
                 if let today = store.todayUsage, today.netTokens > 0 {

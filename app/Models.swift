@@ -32,6 +32,21 @@ struct DecisionItem: Codable, Identifiable, Equatable, Sendable {
         if let s = short_repo, !s.isEmpty { return s }
         return String(repo.split(separator: "/").last ?? Substring(repo))
     }
+
+    func fixPrompt(note: String = "") -> String {
+        let body = context.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? question : context
+        var lines: [String] = [
+            "请处理 PR \(repo)#\(number)（\(title)）的问题，修复并跑通必要校验后推送新提交，由 koklam-pr-bot 自动复审并合并：",
+            "PR 链接：\(url)（当前提交：\(sha8)）",
+        ]
+        let extra = note.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !extra.isEmpty {
+            lines.append("补充决定：\(extra)")
+        }
+        lines.append("")
+        lines.append(body)
+        return lines.joined(separator: "\n")
+    }
 }
 
 struct ResolvedDecision: Codable, Identifiable, Equatable, Sendable {
